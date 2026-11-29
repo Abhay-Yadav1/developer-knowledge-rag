@@ -97,3 +97,65 @@ MMR diversifies the vector-search candidate pool; it does not add a separate spa
 ### Verification
 
 MMR-focused tests are present in `tests/test_retriever.py`, but no test or evaluation run was performed while recording this entry.
+
+## 2026-11-26 — Sparse retrieval with BM25 and rank fusion
+
+### What changed
+
+- `src/retrieval/bm25.py` adds a small in-memory BM25 index over indexed chunks, tokenizing both chunk text and file paths so exact identifiers and filenames can match.
+- `src/ingestion/vector_store.py` exposes stored chunks to build that index. `Retriever(use_hybrid=True)` runs BM25 alongside dense vector retrieval and merges ranked lists with reciprocal rank fusion (RRF).
+- `src/evaluation/runner.py` exposes the option as `--hybrid`; focused tests cover lexical ranking, fusion, relevance, and threshold behavior.
+
+### Why
+
+Vector similarity can miss rare exact terms such as function names, configuration keys, and filenames. BM25 supplies a separate lexical signal, while rank fusion combines orderings without needing to normalize cosine similarity and BM25 scores onto the same numeric scale.
+
+### How it works
+
+BM25 uses term frequency, inverse document frequency, and document-length normalization (`k1=1.5`, `b=0.75`). The index is built from all stored chunks when a hybrid retriever is constructed. RRF adds `1 / (60 + rank)` for each chunk's position in each ranked list and deduplicates by chunk ID. The original cosine score is preserved for the existing `min_score` filter; BM25 rank alone does not make a chunk pass that threshold.
+
+### What I learned
+
+- Dense and sparse retrieval capture different evidence: semantic similarity helps with paraphrases, while BM25 can reward exact repository vocabulary.
+- Rank fusion avoids comparing incomparable raw score scales, but depends on each input list's ordering and the chosen candidate pool.
+- Adding BM25 has a cost: this implementation loads all chunks and builds an in-memory index at retriever startup, so index size affects memory and startup time.
+- Evaluation is only meaningful as a controlled comparison when repository/index, questions, `k`, and threshold match. The saved `hybrid.json` and `baseline.json` use different thresholds (0.65 and 0.5), so their metric differences do not isolate the effect of hybrid retrieval.
+
+### Limitations and next steps
+
+The index is rebuilt in memory rather than persisted or incrementally updated, and the tokenizer is deliberately simple. Try the same evaluation settings with hybrid on and off, inspect per-question wins and losses, and consider lifecycle or scaling improvements if the corpus grows.
+
+### Verification
+
+BM25 unit and hybrid retrieval tests are present in `tests/test_bm25.py` and `tests/test_retriever.py`. The saved `evaluation/results/hybrid.json` reports 18 questions at `k=5`, threshold 0.65: hit rate@k 0.786, MRR 0.631, precision@k 0.314, and refusal accuracy 1.0. These are recorded artifact values; no tests or new evaluation were run while writing this entry.
+
+## 2026-11-27 — Multi-query retrieval with RAG Fusion
+
+### What changed
+
+- `src/retrieval/multi_query.py` asks Groq for up to three alternate search phrasings, keeps the original question, strips simple list formatting, removes case-insensitive duplicates, and falls back to the original query on handled API errors.
+- `src/retrieval/retriever.py` embeds and searches each query, then merges dense result lists with the same RRF helper. `src/evaluation/runner.py` exposes this via `--multi-query`.
+- `tests/test_multi_query.py` uses an injected fake LLM function for offline parsing, deduplication, limits, and fallback checks; a retriever test checks fusion with a fake query generator.
+
+### Why
+
+A question may use different wording from the names and terms in source code. Searching several generated formulations can broaden dense retrieval while preserving the user's original wording as one of the searches.
+
+### How it works
+
+Each query gets its own vector search over a wider candidate pool. RRF combines the ranked lists by chunk ID, retaining the best available cosine score for the later threshold filter. Multi-query mode uses Groq by default, so it adds network latency, API use, and dependence on generated query quality. If the LLM call raises one of the handled API errors, retrieval continues with the original query.
+
+### What I learned
+
+- Query expansion changes the search inputs; fusion then combines rankings, allowing a chunk found by different phrasings to rise in the merged list.
+- Keeping the original query protects against losing the user's intent, and deterministic injected generators make the core retrieval behavior testable without live API calls.
+- More searches do not guarantee better results: generated variants can add noise, and RRF cannot recover evidence missing from every candidate list.
+- The saved `multi_query.json` and `hybrid.json` use the same 18-question set, `k=5`, and threshold 0.65. The recorded multi-query report has hit rate@k 0.857 and MRR 0.750 versus hybrid's 0.786 and 0.631, while refusal accuracy is 0.25 versus 1.0. This is a comparison of those saved runs, not proof of a general improvement; inspect the per-question results and repeat on the same index/settings before drawing a broader conclusion.
+
+### Limitations and next steps
+
+Multi-query retrieval currently expands the dense search; hybrid mode separately adds BM25, and both can be enabled together in the retriever. Compare single-query dense, multi-query dense, hybrid, and combined modes under identical conditions, accounting for Groq cost and latency. Add timeouts or broader failure handling if API resilience is needed.
+
+### Verification
+
+Offline tests are present in `tests/test_multi_query.py` and `tests/test_retriever.py`. The saved `evaluation/results/multi_query.json` reports 18 questions at `k=5`, threshold 0.65: hit rate@k 0.857, MRR 0.750, precision@k 0.365, and refusal accuracy 0.25. No tests or evaluation were run while writing this entry.
