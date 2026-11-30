@@ -28,6 +28,7 @@ def _print_sources(answer, chunks):
 
 
 def main():
+    
     parser = argparse.ArgumentParser(description="Ask questions about the indexed codebase.")
     parser.add_argument("question", help="Your question about the repository")
     parser.add_argument("--db", default="chroma_db", help="ChromaDB folder (default: chroma_db)")
