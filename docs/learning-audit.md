@@ -159,3 +159,35 @@ Multi-query retrieval currently expands the dense search; hybrid mode separately
 ### Verification
 
 Offline tests are present in `tests/test_multi_query.py` and `tests/test_retriever.py`. The saved `evaluation/results/multi_query.json` reports 18 questions at `k=5`, threshold 0.65: hit rate@k 0.857, MRR 0.750, precision@k 0.365, and refusal accuracy 0.25. No tests or evaluation were run while writing this entry.
+
+## 2026-11-30 - Agentic RAG with corrective retrieval (CRAG)
+
+### What changed
+
+- `src/agent/rag_graph.py` adds a LangGraph workflow that retrieves evidence, generates an answer when qualifying chunks are found, rewrites the search query and retries when none are found, and refuses after the configured retry limit.
+- The graph keeps the original question for answer generation while updating a separate search query for retries. Query rewriting uses Groq by default and falls back to the previous query for handled API errors.
+- `ask.py` adds `--agent` and `--max-retries` options. Agent mode can be combined with the existing MMR and hybrid retrieval options.
+- `tests/test_rag_graph.py` covers a direct hit, a successful rewritten retry, refusal after retries, and empty-question validation using injected fake functions.
+
+### Why
+
+The basic RAG path can return no evidence when the user's wording does not match repository vocabulary. A corrective retrieval loop gives the system one or more chances to sharpen its search before it gives up, while retaining an explicit refusal when retrieval still finds nothing.
+
+### How it works
+
+The graph starts with the original question as `current_query`. After retrieval, any chunks that passed the retriever's score threshold route directly to answer generation. An empty result routes to query rewriting while `retry_count` is below `max_retries`; the rewritten query is then retrieved. Once retries are exhausted, the graph returns a refusal. The generator receives the original user question and numbered evidence blocks from the final retrieval.
+
+### What I learned
+
+- Separating the user question from the retrieval query lets search wording change without changing the request being answered.
+- Conditional graph edges make the answer, retry, and refusal paths explicit; dependency injection makes those paths testable without live LLM calls.
+- A retry only helps if the rewrite changes retrieval results. Falling back to the previous query preserves availability but can repeat an unsuccessful search.
+- This workflow treats the presence of threshold-passing chunks as its evidence grade; it does not independently assess whether those chunks actually support the question.
+
+### Limitations and next steps
+
+The default rewriter depends on Groq, adding API latency and cost when the first retrieval misses. The graph grades evidence only by whether retrieval returned chunks, so a future step could evaluate support quality before generation. Compare agent mode with the direct path on answerable and unanswerable questions, recording retrieval attempts, latency, and answer quality.
+
+### Verification
+
+Offline tests for the graph are present in `tests/test_rag_graph.py`, but no test or evaluation run was performed while recording this entry.
