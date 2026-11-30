@@ -9,9 +9,11 @@ A local retrieval-augmented generation (RAG) application for searching software 
 - Splits files into line-based chunks (1,000-character limit and two-line overlap by default), preferring blank-line boundaries and retaining inclusive source line numbers.
 - Embeds chunks locally with FastEmbed (`BAAI/bge-small-en-v1.5` by default) and stores vectors, text, and metadata in Chroma.
 - Retrieves a wider vector candidate pool, reranks candidates with exact query-term overlap, and filters weak matches using a configurable cosine-similarity threshold.
+- Supports optional MMR selection for result diversity, BM25 sparse retrieval fused with vector results using reciprocal rank fusion (RRF), and Groq-powered multi-query search with RRF.
 - Optionally sends retrieved context to Groq to generate an answer with citations to numbered evidence blocks.
+- Offers an optional LangGraph corrective RAG (CRAG) workflow that rewrites and retries a search when the first retrieval returns no chunks above the threshold, then refuses if retries are exhausted.
 
-This is the project's basic end-to-end RAG pipeline: repository files are ingested, embedded and indexed; a query retrieves evidence; and an optional generator answers from that evidence. Retrieval evaluation is also available. The next planned learning step is **hybrid search**: combine dense vector results with sparse keyword results (such as BM25), then compare its performance with the current retriever using the evaluation question set.
+The project includes an end-to-end RAG pipeline, several optional retrieval strategies, and an evaluation runner for comparing retrieval quality. See the [learning audit](docs/learning-audit.md) for implementation reasoning and recorded experiments.
 
 Filename filtering is a safety measure, not a general secret scanner: sensitive content in an ordinary supported file may still be indexed. Review the repository and discovery rules before indexing it.
 
@@ -94,6 +96,12 @@ python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.
 
 The report includes hit rate at 1, 3, and k, mean reciprocal rank (MRR), precision at k, refusal accuracy for unanswerable questions, and a threshold sweep. `--output` saves the summary, sweep, per-question verdicts, expected paths, and top retrieved paths as JSON. To evaluate a hashing-embedder index, add `--demo-embedder`; the embedder must match the one used to build the index. Results depend on the indexed repository and question set, so compare runs using the same inputs.
 
+Optional retrieval modes can be compared with `--mmr`, `--hybrid`, and `--multi-query`; `--mmr-lambda` adjusts MMR's relevance/diversity balance. Multi-query mode uses Groq to generate alternate search phrasings, so it needs `GROQ_API_KEY`. For example:
+
+```bash
+python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --min-score 0.65 --hybrid --mmr --output results/hybrid_mmr.json
+```
+
 [`evaluation/results/baseline.json`](evaluation/results/baseline.json) is a saved evaluation report. Its summary records 18 questions (14 answerable and 4 unanswerable). Treat it as a calibration example for that specific index and question set, not a general performance guarantee.
 
 Compare saved evaluation reports with:
@@ -106,15 +114,17 @@ The comparison shows metric changes and per-question status changes. Compare run
 
 ## Learning roadmap
 
-The project currently covers the basic pipeline and these syllabus topics:
+The project currently covers these topics:
 
 - Document loading, line-based chunking, and source metadata
 - Local embeddings and persistent vector storage
 - Dense similarity retrieval, a score threshold, and lightweight lexical reranking
-- Basic answer generation with retrieved evidence
-- Retrieval metrics and an evaluation question set
+- MMR for balancing relevance and result diversity
+- BM25 sparse retrieval, dense/sparse RRF fusion, and multi-query RAG Fusion
+- Evidence-grounded answer generation and an optional LangGraph corrective retrieval loop
+- Retrieval metrics, threshold sweeps, and saved evaluation reports
 
-The next step is **Module 5: Basic Retrieval Techniques**. The retriever now supports optional Maximal Marginal Relevance (MMR) to balance query relevance with diversity among returned chunks; see [the learning audit](docs/learning-audit.md) for implementation notes. A possible next experiment is hybrid search: add sparse keyword retrieval (for example BM25), combine its ranked results with dense vector results, and evaluate the approaches on the same questions before continuing to the advanced retrieval techniques in Module 6.
+Use the evaluation question set to compare retrieval modes under the same index, questions, `k`, and threshold. Multi-query results also depend on generated query quality and require Groq API access. The [learning audit](docs/learning-audit.md) records implementation notes and caveats for saved comparisons.
 
 ## Ask a question
 
@@ -125,6 +135,15 @@ python ask.py "How does authentication work?"
 ```
 
 `ask.py` reads the default `chroma_db` database and uses the default model and retrieval settings. It expects the database to exist and contain chunks. The generated response is instructed to answer from retrieved evidence and cite evidence block numbers; verify citations against the displayed source paths and line ranges when accuracy matters.
+
+Enable optional retrieval modes or the corrective retrieval agent with:
+
+```bash
+python ask.py "How does authentication work?" --hybrid --mmr
+python ask.py "Where is graph state defined?" --agent --max-retries 2
+```
+
+The `--agent` mode uses Groq to rewrite a search query only after a retrieval attempt returns no chunks above the threshold. It answers the original question using evidence from the successful retrieval, or returns a refusal after the retry limit. `--hybrid` enables BM25 plus vector search; `--mmr` enables diverse chunk selection. These options can be combined.
 
 ## Use the pipeline from Python
 
@@ -157,8 +176,12 @@ src/ingestion/
   vector_store.py            Persistent Chroma storage and similarity search
   indexer.py                 CLI and end-to-end indexing pipeline
 src/retrieval/
-  retriever.py               Similarity thresholding and evidence formatting CLI
+  retriever.py               Dense, MMR, hybrid, and multi-query retrieval
+  bm25.py                    In-memory sparse keyword index
+  multi_query.py             Groq query expansion for RAG Fusion
   generator.py               Groq-based answer generation
+src/agent/
+  rag_graph.py               LangGraph corrective retrieval and refusal flow
 tests/                       Unit and integration tests
 src/evaluation/              Retrieval metrics and question-set evaluation CLI
 evaluation/                  Sample evaluation questions and saved reports under results/
@@ -182,4 +205,4 @@ Tests use temporary repositories and the hashing embedder, so they do not need t
 - [RAG implementation reference](docs/Rag_implementation.md)
 - [Learning and code change audit](docs/learning-audit.md)
 
-The current pipeline uses full index rebuilds rather than incremental updates. Structure-aware chunking and deployment remain future work. Hybrid keyword/vector retrieval is the next planned implementation step; retrieval evaluation is already available to measure its effect.
+The current pipeline uses full index rebuilds rather than incremental updates. The BM25 index is built in memory when hybrid retrieval starts, and the tokenizer is intentionally lightweight. Structure-aware chunking, persisted sparse indexes, and deployment remain possible future improvements.
