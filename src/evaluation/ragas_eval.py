@@ -114,16 +114,26 @@ def main(argv=None):
     parser.add_argument("--model", default="openai/gpt-oss-20b", help="Groq judge model")
     args = parser.parse_args(argv)
 
+    if args.limit < 0:
+        print("Error: --limit must be zero or greater.")
+        return 1
+
     load_dotenv(override=True)
     if not os.environ.get("GROQ_API_KEY"):
-        print("Error: GROQ_API_KEY is missing in your .env file.")
+        print("Error: GROQ_API_KEY is missing. Set it in the shell or project-root .env.")
         return 1
 
     questions = load_questions(args.questions)
     answerable = [q for q in questions if q["expected_files"]][: args.limit]
+    if not answerable:
+        print("Error: no answerable questions were selected for evaluation.")
+        return 1
 
     embedder = FastEmbedEmbedder()
     store = VectorStore(args.db, embedding_model=embedder.name)
+    if store.count() == 0:
+        print(f"Error: database '{args.db}' is empty. Run src.ingestion.indexer first.")
+        return 1
     retriever = Retriever(embedder, store, k=args.k, min_score=args.min_score, use_mmr=True)
     graph = build_rag_graph(retriever)
 

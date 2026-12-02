@@ -15,7 +15,6 @@ at many thresholds without searching again (see `sweep`).
 
 from dataclasses import dataclass
 
-
 @dataclass(frozen=True)
 class Candidate:
     """One retrieved chunk (only the fields metrics need)."""
@@ -39,7 +38,6 @@ class QuestionResult:
     @property
     def answerable(self):
         return len(self.expected_files) > 0
-
 
 def _returned(result, min_score):
     """Candidates that pass the threshold (these are what the user would get)."""
@@ -76,7 +74,6 @@ def hit_rate(results, k, min_score=-1.0):
         if rank is not None and rank <= k:
             hits += 1
     return hits / len(answerable)
-
 
 def mrr(results, min_score=-1.0):
     """Mean reciprocal rank: average of 1/rank of the first correct chunk.

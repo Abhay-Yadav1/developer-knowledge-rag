@@ -1,151 +1,121 @@
 # Developer Knowledge & Codebase Assistant
 
-A local retrieval-augmented generation (RAG) application for searching software documentation and source code. It indexes a repository into a persistent Chroma database, retrieves relevant chunks with source locations, and can pass that evidence to Groq for a cited natural-language answer.
+A local retrieval-augmented generation (RAG) pipeline for searching software documentation and source code. It indexes repository text into Chroma, retrieves relevant chunks with file and line metadata, and optionally uses Groq to produce cited answers.
 
-## What it does
+## Features
 
-- Discovers `.java`, `.py`, `.md`, `.txt`, `.yml`, and `.yaml` files while skipping common generated folders, symlinks, and secret-like filenames.
-- Loads readable UTF-8 text files, skipping files larger than 1 MB, files containing null bytes, and files that cannot be decoded as UTF-8.
-- Splits files into line-based chunks (1,000-character limit and two-line overlap by default), preferring blank-line boundaries and retaining inclusive source line numbers.
-- Embeds chunks locally with FastEmbed (`BAAI/bge-small-en-v1.5` by default) and stores vectors, text, and metadata in Chroma.
-- Retrieves a wider vector candidate pool, reranks candidates with exact query-term overlap, and filters weak matches using a configurable cosine-similarity threshold.
-- Supports optional MMR selection for result diversity, BM25 sparse retrieval fused with vector results using reciprocal rank fusion (RRF), and Groq-powered multi-query search with RRF.
-- Optionally sends retrieved context to Groq to generate an answer with citations to numbered evidence blocks.
-- Offers an optional LangGraph corrective RAG (CRAG) workflow that rewrites and retries a search when the first retrieval returns no chunks above the threshold, then refuses if retries are exhausted.
+- **Local indexing:** persistent Chroma database with FastEmbed vectors.
+- **Source-aware chunks:** file paths and inclusive line ranges retained for citations.
+- **Flexible retrieval:** cosine filtering, lexical reranking, MMR, BM25 hybrid search, and RAG Fusion.
+- **Grounded answers:** Groq generation with numbered evidence citations and explicit refusal behavior.
+- **Corrective retrieval:** optional LangGraph workflow that rewrites a failed query and retries once or more.
+- **Retrieval evaluation:** hit rate, MRR, precision, refusal accuracy, threshold sweep, and report comparison.
 
-The project includes an end-to-end RAG pipeline, several optional retrieval strategies, and an evaluation runner for comparing retrieval quality. See the [learning audit](docs/learning-audit.md) for implementation reasoning and recorded experiments.
+## Quick start
 
-Filename filtering is a safety measure, not a general secret scanner: sensitive content in an ordinary supported file may still be indexed. Review the repository and discovery rules before indexing it.
-
-## Setup
-
-Use Python 3 and install the project dependencies in a virtual environment:
+### 1. Create a virtual environment
 
 ```bash
 python -m venv .venv
-# Windows PowerShell:
+
+# Windows PowerShell
 .venv\Scripts\Activate.ps1
-# macOS/Linux:
+
+# macOS/Linux
 # source .venv/bin/activate
-python -m pip install -r requirements.txt
 ```
 
-The default FastEmbed model is downloaded the first time it is used (about 100-150 MB) and cached locally. Later runs can use the cached model offline. For the answer-generation command, install the optional Groq client and configure an API key:
+### 2. Install dependencies
 
 ```bash
-python -m pip install groq
+python -m pip install -r requirements.txt
+python -m pip install groq langgraph
 ```
 
-Set `GROQ_API_KEY` in your environment or create a project-root `.env` file containing:
+Groq and LangGraph are only needed for answer generation and corrective retrieval. Indexing and retrieval testing do not require an API key.
+
+FastEmbed downloads `BAAI/bge-small-en-v1.5` the first time it is used and caches it locally.
+
+### 3. Set the Groq API key
+
+Create a `.env` file in the project root:
 
 ```dotenv
 GROQ_API_KEY=your_groq_api_key
 ```
 
-Do not commit `.env` or other secrets. The indexer excludes `.env` files, but you should still keep credentials out of source control.
+Alternatively, set `GROQ_API_KEY` in your shell. Never commit `.env` or credentials.
 
-## Index a repository
-
-Index a repository and optionally print the top matching chunks:
+### 4. Index a repository
 
 ```bash
-python -m src.ingestion.indexer path/to/repository --db chroma_db --query "How does authentication work?" --k 3
+python -m src.ingestion.indexer "path/to/repository" --db chroma_db
 ```
 
-On Windows PowerShell:
+Windows example:
 
 ```powershell
-python -m src.ingestion.indexer "C:\path\to\repository" --db chroma_db --query "How does authentication work?" --k 3
+python -m src.ingestion.indexer "C:\path\to\repository" --db chroma_db
 ```
 
-By default, indexing rebuilds the selected database contents from the repository, removing chunks for changed or deleted files. To search an existing database without re-indexing, use `--no-index`:
+Indexing rebuilds the selected database by default. This removes stale chunks for changed or deleted files.
 
-```bash
-python -m src.ingestion.indexer path/to/repository --db chroma_db --no-index --query "password reset" --k 5
-```
-
-The `repo` argument remains required with `--no-index`, though it is not read. The indexer and search commands must use the same embedding model. The database is stored in the selected local folder (`chroma_db` by default).
-
-For a quick pipeline demo without downloading a model, use the deterministic word-hashing embedder:
-
-```bash
-python -m src.ingestion.indexer path/to/repository --db demo_db --demo-embedder --query "reset a user password"
-```
-
-Hashing vectors are lexical, not semantic. When searching an existing index, use `--demo-embedder` only if that index was also built with it.
-
-## Retrieve evidence
-
-The retrieval CLI shows the candidate scores, source locations, and which chunks pass the similarity threshold. This is useful for checking whether the default threshold (0.65) suits your repository:
-
-```bash
-python -m src.retrieval.retriever "How does authentication work?" --db chroma_db --k 5 --min-score 0.65
-```
-
-For a hashing-embedder index, add `--demo-embedder`. The threshold is a starting point and depends on the model and data; inspect real scores and adjust it as needed.
-
-## Evaluate retrieval
-
-The evaluation runner compares retrieved chunks with expected repository files. Its question file must contain a non-empty `questions` array. Each entry needs an `id`, a non-empty `question`, and an `expected_files` array of repository-relative paths. An empty `expected_files` array marks a question as unanswerable; `category` is optional. See [the sample question set](evaluation/questions_intelligent_db_query_agent.json).
-
-Run an evaluation against an index built from the repository that the questions describe:
-
-```bash
-python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --min-score 0.65 --output results.json
-```
-
-The report includes hit rate at 1, 3, and k, mean reciprocal rank (MRR), precision at k, refusal accuracy for unanswerable questions, and a threshold sweep. `--output` saves the summary, sweep, per-question verdicts, expected paths, and top retrieved paths as JSON. To evaluate a hashing-embedder index, add `--demo-embedder`; the embedder must match the one used to build the index. Results depend on the indexed repository and question set, so compare runs using the same inputs.
-
-Optional retrieval modes can be compared with `--mmr`, `--hybrid`, and `--multi-query`; `--mmr-lambda` adjusts MMR's relevance/diversity balance. Multi-query mode uses Groq to generate alternate search phrasings, so it needs `GROQ_API_KEY`. For example:
-
-```bash
-python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --min-score 0.65 --hybrid --mmr --output results/hybrid_mmr.json
-```
-
-[`evaluation/results/baseline.json`](evaluation/results/baseline.json) is a saved evaluation report. Its summary records 18 questions (14 answerable and 4 unanswerable). Treat it as a calibration example for that specific index and question set, not a general performance guarantee.
-
-Compare saved evaluation reports with:
-
-```bash
-python -m src.evaluation.compare evaluation/results/baseline.json evaluation/results/path_header.json
-```
-
-The comparison shows metric changes and per-question status changes. Compare runs made with the same repository, question set, and evaluation settings.
-
-## Learning roadmap
-
-The project currently covers these topics:
-
-- Document loading, line-based chunking, and source metadata
-- Local embeddings and persistent vector storage
-- Dense similarity retrieval, a score threshold, and lightweight lexical reranking
-- MMR for balancing relevance and result diversity
-- BM25 sparse retrieval, dense/sparse RRF fusion, and multi-query RAG Fusion
-- Evidence-grounded answer generation and an optional LangGraph corrective retrieval loop
-- Retrieval metrics, threshold sweeps, and saved evaluation reports
-
-Use the evaluation question set to compare retrieval modes under the same index, questions, `k`, and threshold. Multi-query results also depend on generated query quality and require Groq API access. The [learning audit](docs/learning-audit.md) records implementation notes and caveats for saved comparisons.
-
-## Ask a question
-
-After indexing with the default FastEmbed model, ask a question using the configured Groq API key:
+### 5. Ask a question
 
 ```bash
 python ask.py "How does authentication work?"
 ```
 
-`ask.py` reads the default `chroma_db` database and uses the default model and retrieval settings. It expects the database to exist and contain chunks. The generated response is instructed to answer from retrieved evidence and cite evidence block numbers; verify citations against the displayed source paths and line ranges when accuracy matters.
+The answer uses `chroma_db` and the default `BAAI/bge-small-en-v1.5` embedding model. Verify any displayed source path and line range before relying on a citation.
 
-Enable optional retrieval modes or the corrective retrieval agent with:
+## Common workflows
+
+### Search an existing index
+
+Add `--query` to preview retrieval results while indexing, or use `--no-index` to search without rebuilding:
 
 ```bash
-python ask.py "How does authentication work?" --hybrid --mmr
-python ask.py "Where is graph state defined?" --agent --max-retries 2
+python -m src.ingestion.indexer "path/to/repository" --db chroma_db --no-index --query "password reset" --k 5
 ```
 
-The `--agent` mode uses Groq to rewrite a search query only after a retrieval attempt returns no chunks above the threshold. It answers the original question using evidence from the successful retrieval, or returns a refusal after the retry limit. `--hybrid` enables BM25 plus vector search; `--mmr` enables diverse chunk selection. These options can be combined.
+The `repo` argument is still required with `--no-index`.
 
-## Use the pipeline from Python
+### Inspect retrieval scores
+
+```bash
+python -m src.retrieval.retriever "How does authentication work?" --db chroma_db --k 5 --min-score 0.65
+```
+
+The default threshold is a starting point. Use this command to inspect real cosine scores for your repository, model, and questions.
+
+### Enable retrieval strategies
+
+```bash
+# Diversify selected chunks
+python ask.py "How does authentication work?" --mmr
+
+# Combine vector search with BM25
+python ask.py "How does authentication work?" --hybrid
+
+# Combine strategies and rewrite/retry failed retrievals
+python ask.py "Where is graph state defined?" --hybrid --mmr --agent --max-retries 2
+```
+
+`--agent` rewrites the query only after a retrieval attempt finds no chunks above the threshold. It refuses after the configured retry limit.
+
+### Use the no-download demo embedder
+
+```bash
+python -m src.ingestion.indexer "path/to/repository" --db demo_db --demo-embedder --query "reset a user password"
+```
+
+The hashing embedder is lexical and not semantic. Every search against a demo index must use `--demo-embedder` with the same database:
+
+```bash
+python -m src.retrieval.retriever "password reset" --db demo_db --demo-embedder
+```
+
+## Python API
 
 ```python
 from src.ingestion.embedder import FastEmbedEmbedder
@@ -158,45 +128,84 @@ store = VectorStore("chroma_db", embedding_model=embedder.name)
 index_repository("path/to/repository", embedder, store)
 
 result = Retriever(embedder, store).retrieve("How does authentication work?")
-if result.found:
-    print(format_context(result))
-else:
-    print("No chunks passed the relevance threshold.")
+print(format_context(result) if result.found else "No relevant chunks found.")
 ```
 
-## Project layout
+Always use the same embedding model for indexing and searching.
 
-```text
-ask.py                       Retrieve evidence and generate an answer with Groq
-src/ingestion/
-  file_discovery.py          Find eligible repository files
-  loader.py                  Read eligible text files safely
-  chunker.py                 Create line-based chunks with citation metadata
-  embedder.py                FastEmbed and hashing embedding implementations
-  vector_store.py            Persistent Chroma storage and similarity search
-  indexer.py                 CLI and end-to-end indexing pipeline
-src/retrieval/
-  retriever.py               Dense, MMR, hybrid, and multi-query retrieval
-  bm25.py                    In-memory sparse keyword index
-  multi_query.py             Groq query expansion for RAG Fusion
-  generator.py               Groq-based answer generation
-src/agent/
-  rag_graph.py               LangGraph corrective retrieval and refusal flow
-tests/                       Unit and integration tests
-src/evaluation/              Retrieval metrics and question-set evaluation CLI
-evaluation/                  Sample evaluation questions and saved reports under results/
-docs/                        Architecture, chunking, and RAG design notes
+## Evaluation
+
+The question file is a JSON object with a non-empty `questions` array. Each question has:
+
+```json
+{
+  "id": "auth-1",
+  "question": "How does authentication work?",
+  "expected_files": ["src/auth.py"],
+  "category": "code"
+}
 ```
+
+Paths are relative to the indexed repository. An empty `expected_files` array marks an unanswerable question. See [the sample question set](evaluation/questions_intelligent_db_query_agent.json).
+
+Run retrieval evaluation:
+
+```bash
+python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --min-score 0.65 --output results.json
+```
+
+Optional strategies:
+
+```bash
+python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --hybrid --mmr --output results/hybrid_mmr.json
+python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --multi-query --output results/multi_query.json
+```
+
+Multi-query evaluation requires `GROQ_API_KEY`.
+
+The report includes hit rate at 1, 3, and k; MRR; precision at k; refusal accuracy; and a threshold sweep. Compare two saved reports with:
+
+```bash
+python -m src.evaluation.compare evaluation/results/baseline.json evaluation/results/path_header.json
+```
+
+Saved reports in [evaluation/results/](evaluation/results/) are calibration examples for a particular repository, index, and question set, not general performance guarantees.
 
 ## Tests
-
-Run the test suite with:
 
 ```bash
 pytest
 ```
 
-Tests use temporary repositories and the hashing embedder, so they do not need the FastEmbed model download or Groq API access.
+The suite uses temporary repositories and the hashing embedder, so it does not require FastEmbed downloads or Groq access.
+
+## Project layout
+
+```text
+ask.py                       Question-answering CLI
+src/
+  ingestion/
+    file_discovery.py        Discover eligible repository files
+    loader.py                Safely read text files
+    chunker.py               Create line-aware chunks
+    embedder.py              FastEmbed and hashing embedders
+    vector_store.py          Persistent Chroma storage
+    indexer.py               Indexing CLI
+  retrieval/
+    retriever.py             Dense, MMR, hybrid, and multi-query retrieval
+    bm25.py                  In-memory sparse retrieval and RRF
+    multi_query.py           Groq query expansion
+    generator.py             Cited answer generation
+  agent/
+    rag_graph.py             LangGraph corrective retrieval workflow
+  evaluation/
+    runner.py                Retrieval evaluation CLI
+    metrics.py               Retrieval metrics
+    compare.py               Compare saved reports
+tests/                       Unit and integration tests
+evaluation/                  Question sets and saved reports
+docs/                        Architecture and implementation notes
+```
 
 ## Design notes
 
@@ -205,4 +214,17 @@ Tests use temporary repositories and the hashing embedder, so they do not need t
 - [RAG implementation reference](docs/Rag_implementation.md)
 - [Learning and code change audit](docs/learning-audit.md)
 
-The current pipeline uses full index rebuilds rather than incremental updates. The BM25 index is built in memory when hybrid retrieval starts, and the tokenizer is intentionally lightweight. Structure-aware chunking, persisted sparse indexes, and deployment remain possible future improvements.
+### Ingestion and indexing
+
+Supported text extensions are `.java`, `.py`, `.md`, `.txt`, `.yml`, and `.yaml`. Discovery skips common generated folders, symlinks, and secret-like filenames.
+
+Load limits reject files over 1 MB, null-byte files, unreadable UTF-8 files, and unreadable symlinks. Chunks use a 1,000-character limit with a two-line overlap and prefer blank-line boundaries.
+
+Filename filtering is not a complete secret scanner. Review repository contents and discovery rules before indexing.
+
+### Current limitations
+
+- Indexes are rebuilt rather than incrementally updated.
+- The BM25 index is recreated in memory for hybrid retrieval.
+- The default lexical tokenizer is intentionally lightweight.
+- Retrieval quality depends on the embedding model, repository, chunking, and threshold.
