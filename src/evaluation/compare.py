@@ -13,6 +13,7 @@ import json
 import sys
 from pathlib import Path
 
+# load the ragas metrics so they can be used to compare two runs
 def load_report(path):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))

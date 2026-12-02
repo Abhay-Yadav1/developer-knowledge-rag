@@ -20,7 +20,6 @@ from src.ingestion.embedder import FastEmbedEmbedder
 from src.ingestion.vector_store import VectorStore
 from src.retrieval.retriever import DEFAULT_K, Retriever
 
-
 def build_ragas_samples(questions, graph, limit=3):
     """Runs the LangGraph agent on answerable questions and packs RAGAS samples."""
     # Only evaluate answerable questions (unanswerable ones are already tested by refusal_accuracy)
