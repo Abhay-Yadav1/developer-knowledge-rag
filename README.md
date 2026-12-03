@@ -68,6 +68,38 @@ python ask.py "How does authentication work?"
 
 The answer uses `chroma_db` and the default `BAAI/bge-small-en-v1.5` embedding model. Verify any displayed source path and line range before relying on a citation.
 
+### 6. Run the HTTP API (GitHub repository workflow)
+
+The API supports ingesting a public GitHub, GitLab, or Bitbucket repository and then asking questions against its isolated collection. Start the service from the project root:
+
+```bash
+python -m uvicorn src.api.app:app --reload --port 8000
+```
+
+The default development API key is `dev-secret-key`. For anything beyond local development, set `INTERNAL_API_KEY` in the environment (or `.env`) and send it in the `X-API-Key` header. Swagger UI is available at `http://127.0.0.1:8000/docs`.
+
+First ingest the repository. Use a short unique `repo_id` of your choice (for example `shop-api`); it is an identifier, **not** the GitHub URL or a local folder path. Put the public HTTPS repository URL in `repo_url`:
+
+```bash
+curl -X POST http://127.0.0.1:8000/ingest \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: dev-secret-key" \
+  -d '{"repo_id":"shop-api","repo_url":"https://github.com/OWNER/REPOSITORY"}'
+```
+
+Then use the same `repo_id` when asking:
+
+```bash
+curl -X POST http://127.0.0.1:8000/ask \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: dev-secret-key" \
+  -d '{"repo_id":"shop-api","question":"How does SQL validation work?","max_retries":1}'
+```
+
+Swagger UI can do the same: authorize with the API key, call `/ingest`, then call `/ask` with the matching `repo_id`. The `/ask` endpoint alone does not clone or index a repository; if that ID has not been ingested, it returns 404. The API's `/ingest` endpoint accepts public HTTPS Git URLs. To index a local desktop folder, use the CLI workflow above, then ask through `ask.py`; a local path is not accepted as the API's `repo_url`.
+
+Each `repo_id` maps to a sanitized Chroma collection name, so use the same ID for re-ingestion and questions. Sanitization replaces unsupported characters and may cause two different IDs to map to the same collection; prefer simple unique IDs containing letters, digits, `_`, or `-`. Re-ingesting an ID replaces that collection's indexed content and clears its cached answers.
+
 ## Common workflows
 
 ### Search an existing index
@@ -191,6 +223,9 @@ src/
     embedder.py              FastEmbed and hashing embedders
     vector_store.py          Persistent Chroma storage
     indexer.py               Indexing CLI
+    service.py               Local/Git URL ingestion helpers for the API
+  api/
+    app.py                   FastAPI /health, /ingest, and /ask endpoints
   retrieval/
     retriever.py             Dense, MMR, hybrid, and multi-query retrieval
     bm25.py                  In-memory sparse retrieval and RRF

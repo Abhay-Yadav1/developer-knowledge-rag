@@ -191,3 +191,37 @@ The default rewriter depends on Groq, adding API latency and cost when the first
 ### Verification
 
 Offline tests for the graph are present in `tests/test_rag_graph.py`, but no test or evaluation run was performed while recording this entry.
+
+## 2026-12-03 - Multi-tenant HTTP ingestion and repository queries
+
+### What changed
+
+- `src/api/app.py` exposes `/health`, `/ingest`, and `/ask`. The ingest and ask endpoints require the `X-API-Key` header; the development fallback is `dev-secret-key`, and deployments can set `INTERNAL_API_KEY`.
+- `POST /ingest` accepts a `repo_id` plus a public HTTPS GitHub, GitLab, or Bitbucket `repo_url`. `src/ingestion/service.py` shallow-clones the repository into a temporary directory, chunks and embeds supported files, and stores them in a Chroma collection selected from the `repo_id`.
+- `POST /ask` must use the same `repo_id`. The API resolves that tenant's collection, builds and reuses a retriever/agent graph, and returns an answer with source paths, line ranges, scores, retry count, and cache status.
+- Re-ingestion replaces the collection's chunks and invalidates that tenant's cached answers and graph. `README.md` now documents the API startup and the ingest-then-ask workflow.
+
+### Why
+
+The API previously made it unclear whether `repo_id` was a Git URL or a local path, and an ask request alone did not explain how repository content reached the vector index. Explicitly documenting the two-step HTTP flow makes the identifier, source URL, and local CLI indexing workflows distinct.
+
+### How it works
+
+`repo_id` is a tenant identifier, not a repository location. `sanitize_collection_name` maps it to a Chroma-compatible collection name. `/ingest` takes the remote repository location in `repo_url`; `/ask` uses the ID to select the corresponding collection. For local folders, use `src.ingestion.indexer` and the CLI/Python query path instead of `/ingest`.
+
+### What I learned
+
+- In a multi-tenant retrieval API, tenant identity must select the storage collection, not merely distinguish cache entries.
+- Ingestion and querying are separate operations: indexing creates the evidence store, while `/ask` only retrieves from an existing collection.
+- Normalizing IDs for a storage system can create collisions, so callers should use simple, unique IDs and the service should treat the normalized value as the collection identity.
+
+### Limitations and next steps
+
+- The API ingestion endpoint only accepts public HTTPS Git URLs and has a 120-second clone timeout; it does not accept local paths or authenticated private repositories.
+- `repo_id` normalization can map distinct strings to the same collection; uniqueness should be enforced at the caller or with a persistent ID-to-collection mapping.
+- `chroma_db` must be persisted when running in Docker, or indexed collections will not survive container replacement.
+- The in-memory graph and answer cache are process-local and are lost on restart; multi-worker deployments would need shared cache/coordination or accept per-worker state.
+
+### Verification
+
+`README.md`, `src/api/app.py`, `src/ingestion/service.py`, `Dockerfile`, `.dockerignore`, and `tests/test_api.py` were reviewed to align the instructions with the implementation. No tests or live API calls were run while recording this documentation update.
