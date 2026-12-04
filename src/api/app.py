@@ -8,13 +8,12 @@ Endpoints:
 
 from contextlib import asynccontextmanager
 import os
-import time
 from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
-
+from src.infra.cache import create_answer_cache
 from src.agent.rag_graph import build_rag_graph, run_agentic_rag
 from src.ingestion.embedder import FastEmbedEmbedder
 from src.ingestion.service import ingest_github_url, sanitize_collection_name
@@ -22,9 +21,6 @@ from src.ingestion.vector_store import VectorStore
 from src.retrieval.retriever import Retriever
 
 load_dotenv(override=True)
-
-CACHE_TTL_SECONDS = 300  # 5 minutes cache (Phase 2 mein Redis se replace hoga)
-
 
 # --- 1. Pydantic Schemas ---
 
@@ -69,9 +65,11 @@ def create_app(
     ingest_fn: Any = None,
     api_key: str | None = None,
     db_path: str = "chroma_db",
+    answer_cache: Any = None,
 ) -> FastAPI:
     expected_key = api_key or os.environ.get("INTERNAL_API_KEY", "dev-secret-key")
-    answer_cache: dict[tuple[str, str], tuple[float, AskResponse]] = {}
+    # Agar pytest chal raha hai (graph injected) toh bina REDIS_URL ke InMemory use hoga
+    cache = answer_cache or create_answer_cache(redis_url="" if graph is not None else None)
     tenant_graphs: dict[str, Any] = {}
 
     @asynccontextmanager
@@ -79,7 +77,7 @@ def create_app(
         app.state.injected_graph = graph
         app.state.embedder = None if graph is not None else FastEmbedEmbedder()
         yield
-        answer_cache.clear()
+        if graph is not None: cache.clear()
         tenant_graphs.clear()
 
     app = FastAPI(
@@ -115,7 +113,7 @@ def create_app(
     # --- 5. Endpoints ---
     @app.get("/health")
     def health_check():
-        return {"status": "ok", "service": "rag-ai-microservice"}
+        return {"status": "ok", "service": "rag-ai-microservice", "cache_backend": type(cache).__name__}
 
     @app.post("/ingest", response_model=IngestResponse, dependencies=[Depends(verify_api_key)])
     def ingest_repo(payload: IngestRequest):
@@ -133,11 +131,9 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-        # Re-indexing ke baad purana graph aur cached answers invalidate karo
+        # Re-indexing ke baad purana graph aur Redis/In-Memory cache dono invalidate karo
         tenant_graphs.pop(collection_name, None)
-        stale_keys = [k for k in answer_cache if k[0] == payload.repo_id]
-        for k in stale_keys:
-            del answer_cache[k]
+        cache.invalidate_repo(payload.repo_id)
 
         return IngestResponse(
             repo_id=payload.repo_id,
@@ -149,17 +145,12 @@ def create_app(
 
     @app.post("/ask", response_model=AskResponse, dependencies=[Depends(verify_api_key)])
     def ask_question(payload: AskRequest):
-        cache_key = (payload.repo_id, payload.question.strip().lower())
-        now = time.time()
+        # Step A: Shared cache (Redis ya In-Memory) check karo
+        cached_data = cache.get(payload.repo_id, payload.question)
+        if cached_data is not None:
+            return AskResponse.model_validate(cached_data).model_copy(update={"cached": True})
 
-        # Step A: Cache check
-        if cache_key in answer_cache:
-            ts, cached_resp = answer_cache[cache_key]
-            if now - ts < CACHE_TTL_SECONDS:
-                return cached_resp.model_copy(update={"cached": True})
-            del answer_cache[cache_key]
-
-        # Step B: Target tenant ka graph resolve karke LangGraph agent chalao
+        # Step B: Cache miss -> Target tenant ka graph resolve karke LangGraph agent chalao
         target_graph = _get_graph(payload.repo_id)
         state = run_agentic_rag(
             target_graph,
@@ -185,7 +176,8 @@ def create_app(
             sources=sources,
         )
 
-        answer_cache[cache_key] = (now, response)
+        # Step C: JSON-serializable dict cache mein save karo
+        cache.set(payload.repo_id, payload.question, response.model_dump())
         return response
 
     return app
