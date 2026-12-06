@@ -4,3 +4,8 @@ fastembed>=0.9
 pytest>=8
 python-dotenv>=1.0
 redis>=5.0
+
+#Commands
+python -m uvicorn src.api.app:app --reload --port 8000
+docker compose up -d
+docker exec -it rag-redis redis-cli KEYS "rag:ans:*"
