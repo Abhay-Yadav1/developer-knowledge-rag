@@ -225,3 +225,34 @@ The API previously made it unclear whether `repo_id` was a Git URL or a local pa
 ### Verification
 
 `README.md`, `src/api/app.py`, `src/ingestion/service.py`, `Dockerfile`, `.dockerignore`, and `tests/test_api.py` were reviewed to align the instructions with the implementation. No tests or live API calls were run while recording this documentation update.
+
+## 2026-12-07 - Kafka-based asynchronous repository ingestion
+
+### What changed
+
+- `src/infra/kafka_worker.py` consumes repository ingestion requests from a configurable Kafka topic, validates each payload, indexes the remote repository into a collection derived from `repo_id`, invalidates cached answers, and publishes a `READY` or `FAILED` status event.
+- The worker disables automatic offset commits and commits after processing and status publication. `src/infra/kafka_test_producer.py` provides a CLI for submitting a request keyed by repository ID.
+- `docker-compose.yml` provides local Redis and single-node Kafka services. The README now documents the optional worker setup, environment variables, request flow, and its at-least-once processing behavior.
+
+### Why
+
+The HTTP `/ingest` endpoint performs ingestion within the request lifecycle. A Kafka queue provides an alternative for callers that want to submit a job and receive a later status event, while allowing worker processes to share the ingestion load.
+
+### How it works
+
+The worker uses `repo.ingest.requested`, `repo.ingest.status`, and consumer group `rag-ingestion-workers` by default; each can be configured through environment variables. It clones and indexes through `ingest_github_url`, using a Chroma collection selected from the sanitized repository ID. On success, it invalidates the repo's answer cache and sends status JSON with indexed file and chunk counts. The producer and status messages use `repo_id` as the Kafka key, preserving per-key partition ordering. Offsets are committed only after processing returns, including after the status publisher confirms the status send.
+
+### What I learned
+
+- Kafka keys determine partition placement and ordering scope; they do not by themselves guarantee exactly-once processing.
+- Manual offset commits reduce the chance of losing an unfinished request, but a crash after side effects and before commit can repeat the job. Ingestion and cache invalidation should therefore tolerate retries.
+- Cache invalidation only reaches the API process when both processes use the same Redis instance. In-memory fallback caches are process-local and cannot provide cross-process invalidation.
+- A request queue and a status topic separate job submission from completion, but callers need to correlate status events using the repository ID and any application-level job tracking they add.
+
+### Limitations and next steps
+
+The worker currently has no dead-letter topic, retry/backoff policy, schema/version validation, or persistent job state beyond Kafka offsets. Malformed JSON may fail in the Kafka deserializer before `process_ingest_event` can publish a failure status. `repo_id` is used as the status key, so multiple jobs for one repository are ordered but are not uniquely identified. The provided Compose setup is single-node development infrastructure; production needs secured and durable broker/cache configuration and operational monitoring.
+
+### Verification
+
+Reviewed `src/infra/kafka_worker.py`, `src/infra/kafka_test_producer.py`, `src/infra/cache.py`, `docker-compose.yml`, and the related tests to document the implemented flow. No tests, Docker services, Kafka broker, or live ingestion were run while making this documentation update.
