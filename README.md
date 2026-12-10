@@ -295,3 +295,83 @@ Filename filtering is not a complete secret scanner. Review repository contents 
 - The BM25 index is recreated in memory for hybrid retrieval.
 - The default lexical tokenizer is intentionally lightweight.
 - Retrieval quality depends on the embedding model, repository, chunking, and threshold.
+
+## Running the Full Stack with Docker (Any Laptop)
+
+This setup spins up all 6 services (**MySQL 8**, **Redis**, **Apache Kafka**, **AuthRagServer**, **FastAPI RAG Service**, and **Kafka Ingestion Worker**) with zero local Python/Java/Maven setup required.
+
+### Prerequisites
+* **Docker Desktop** installed and running (green "Engine running" status).
+* Both repositories cloned locally:
+  * `developer-knowledge-rag`
+  * `AuthRagServer`
+
+### 1. Pull Latest Changes (Both Repos)
+```powershell
+cd path\to\AuthRagServer
+git pull
+
+cd path\to\developer-knowledge-rag
+git pull
+```
+
+### 2. Create `.env` in `developer-knowledge-rag`
+Create a `.env` file in the root of `developer-knowledge-rag` (this file is gitignored and must exist on each machine):
+
+```env
+GROQ_API_KEY=gsk_your_actual_groq_api_key
+INTERNAL_API_KEY=dev-secret-key
+# Optional: set this if AuthRagServer is not in ../AuthRagServer (use forward slashes)
+AUTH_SERVER_PATH=../AuthRagServer
+```
+
+### 3. Build and Start All Services
+Run from inside `developer-knowledge-rag`:
+
+```powershell
+# First time on a machine (or after code/Dockerfile changes)
+docker compose up -d --build
+
+# Normal daily start (no rebuild needed)
+docker compose up -d
+```
+
+### 4. Verify Services & Health Checks
+Wait ~15–20 seconds after startup, then verify:
+
+```powershell
+# Check all 6 containers are Up
+docker ps
+
+# Verify Auth Server (Port 9000)
+curl.exe http://localhost:9000/api/auth/health
+
+# Verify FastAPI AI Service + Redis Cache (Port 8000)
+curl.exe http://localhost:8000/health
+
+# Verify MySQL schemas (auth_db & core_db on host port 3307)
+docker exec -it rag-mysql mysql -u root -prootpassword -e "SHOW TABLES FROM auth_db; SHOW TABLES FROM core_db;"
+```
+
+### 5. Useful Management Commands
+```powershell
+# View logs for a specific service
+docker logs -f rag-auth-server
+docker logs -f rag-ai-api
+docker logs -f rag-kafka-worker
+
+# Stop all containers (keeps MySQL, Redis, ChromaDB, and FastEmbed volumes intact)
+docker compose down
+
+# Stop and wipe all database/cache volumes (fresh reset)
+docker compose down -v
+```
+
+### Service Port Map
+| Service | Host Port | Notes |
+| :--- | :--- | :--- |
+| **AuthRagServer** | `9000` | OAuth2 / OIDC Auth Server (`/oauth2/jwks`, `/api/auth/register`) |
+| **FastAPI AI API** | `8000` | Multi-tenant RAG API (`/ask`, `/ingest`, Swagger at `/docs`) |
+| **MySQL 8** | `3307` | Hosts isolated `auth_db` and `core_db` schemas (`root` / `rootpassword`) |
+| **Redis 7** | `6379` | Distributed answer cache & rate limiting |
+| **Apache Kafka** | `9092` | Async repo ingestion (`repo.ingest.requested` / `repo.ingest.status`) |
