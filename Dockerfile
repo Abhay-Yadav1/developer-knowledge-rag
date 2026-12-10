@@ -1,32 +1,30 @@
 FROM python:3.11-slim
 
-# Environment variables: unbuffered logs aur bytecode files disable
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    FASTEMBED_CACHE_PATH=/app/.cache/fastembed
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-# `git` zaroori hai kyunki POST /ingest `git clone --depth 1` chalata hai
+# git (shallow clone) + build-essential (agar koi package Linux par C extension compile kare)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Pehle dependencies install karo taaki Docker layer cache ka faayda mile
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt \
-    && pip install --no-cache-dir fastapi uvicorn langgraph fastembed chromadb groq python-dotenv
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir --default-timeout=120 -r requirements.txt
 
-# Application code copy karo
 COPY src/ ./src/
 
-# Security: Production container ko root user se nahi chalana chahiye
-RUN useradd -m appuser && mkdir -p /app/chroma_db /app/.cache/fastembed && chown -R appuser:appuser /app
+RUN useradd -m appuser \
+    && mkdir -p /app/chroma_db /home/appuser/.cache/fastembed \
+    && chown -R appuser:appuser /app /home/appuser/.cache
+
 USER appuser
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" || exit 1
 
 CMD ["uvicorn", "src.api.app:app", "--host", "0.0.0.0", "--port", "8000"]

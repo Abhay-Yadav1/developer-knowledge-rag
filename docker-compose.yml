@@ -1,4 +1,23 @@
 services:
+  # ==========================================
+  # INFRASTRUCTURE LAYER
+  # ==========================================
+  mysql:
+    image: mysql:8.0
+    container_name: rag-mysql
+    ports:
+      - "3307:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./infra/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
   redis:
     image: redis:7-alpine
     container_name: rag-redis
@@ -7,6 +26,11 @@ services:
     command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   kafka:
     image: apache/kafka:latest
@@ -30,19 +54,82 @@ services:
       CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
     volumes:
       - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 15s
 
-  mysql:
-    image: mysql:8.0
-    container_name: rag-mysql
+  # ==========================================
+  # APPLICATION MICROSERVICES
+  # ==========================================
+  auth-server:
+    build:
+      context: ${AUTH_SERVER_PATH:-../AuthRagServer}
+      dockerfile: Dockerfile
+    container_name: rag-auth-server
     ports:
-      - "3307:3306"
+      - "9000:9000"
     environment:
-      MYSQL_ROOT_PASSWORD: rootpassword
+      # Docker network ke andar MySQL service name `mysql` aur internal port `3306` hai
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: root
+      MYSQL_PASSWORD: rootpassword
+      # Issuer localhost:9000 hi rahega taaki local Core Backend & Browser token verify kar sakein
+      AUTH_ISSUER_URI: http://localhost:9000
+      FRONTEND_URL: http://localhost:5173
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+
+  rag-ai-api:
+    image: devrag-ai:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rag-ai-api
+    ports:
+      - "8000:8000"
+    environment:
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-secret-key}
+      REDIS_URL: redis://redis:6379/0
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
     volumes:
-      - mysql_data:/var/lib/mysql
-      - ./infra/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - chroma_data:/app/chroma_db
+      - fastembed_cache:/home/appuser/.cache/fastembed
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  rag-kafka-worker:
+    image: devrag-ai:latest
+    pull_policy: never
+    container_name: rag-kafka-worker
+    command: ["python", "-m", "src.infra.kafka_worker"]
+    environment:
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      REDIS_URL: redis://redis:6379/0
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    volumes:
+      - chroma_data:/app/chroma_db
+      - fastembed_cache:/home/appuser/.cache/fastembed
+    depends_on:
+      rag-ai-api:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
+  mysql_data:
   redis_data:
   kafka_data:
-  mysql_data:
+  chroma_data:
+  fastembed_cache:

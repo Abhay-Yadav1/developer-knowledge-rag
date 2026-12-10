@@ -1,9 +1,13 @@
-# Versions below are the ones this project was tested with (lower bounds).
 chromadb>=1.5
 fastembed>=0.9
-pytest>=8
+fastapi>=0.115
+uvicorn>=0.30
+langgraph>=0.2
+groq>=0.11
 python-dotenv>=1.0
 redis>=5.0
+kafka-python>=2.0
+pytest>=8
 
 #Commands
 python -m uvicorn src.api.app:app --reload --port 8000
