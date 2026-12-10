@@ -44,7 +44,7 @@ def test_process_ingest_event_publishes_failed_on_ingestion_error():
         event={"repo_id": "repo_999", "repo_url": "https://github.com/example/missing"},
         ingest_fn=failing_ingest,
         cache=cache,
-        publish_status_fn=lambda k, p: published.append((k, p)),
+        publish_status_fn=lambda k, p: published.append((k, p)),    
     )
 
     assert result["status"] == "FAILED"

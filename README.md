@@ -30,9 +30,10 @@ python -m venv .venv
 ```bash
 python -m pip install -r requirements.txt
 python -m pip install groq langgraph
+python -m pip install kafka-python
 ```
 
-Groq and LangGraph are only needed for answer generation and corrective retrieval. Indexing and retrieval testing do not require an API key.
+Groq and LangGraph are only needed for answer generation and corrective retrieval. `kafka-python` is only needed for the asynchronous Kafka ingestion worker and test producer. Indexing and retrieval testing do not require an API key.
 
 FastEmbed downloads `BAAI/bge-small-en-v1.5` the first time it is used and caches it locally.
 
@@ -99,6 +100,33 @@ curl -X POST http://127.0.0.1:8000/ask \
 Swagger UI can do the same: authorize with the API key, call `/ingest`, then call `/ask` with the matching `repo_id`. The `/ask` endpoint alone does not clone or index a repository; if that ID has not been ingested, it returns 404. The API's `/ingest` endpoint accepts public HTTPS Git URLs. To index a local desktop folder, use the CLI workflow above, then ask through `ask.py`; a local path is not accepted as the API's `repo_url`.
 
 Each `repo_id` maps to a sanitized Chroma collection name, so use the same ID for re-ingestion and questions. Sanitization replaces unsupported characters and may cause two different IDs to map to the same collection; prefer simple unique IDs containing letters, digits, `_`, or `-`. Re-ingesting an ID replaces that collection's indexed content and clears its cached answers.
+
+### 7. Queue repository ingestion with Kafka
+
+The optional Kafka worker consumes JSON jobs from `repo.ingest.requested`, indexes each public HTTPS Git repository into a collection for its `repo_id`, clears that repository's cached answers, and publishes a `READY` or `FAILED` event to `repo.ingest.status`. It can run alongside the HTTP API; the Compose file starts Redis and Kafka, not the API or worker.
+
+Start the local Redis and single-node Kafka services:
+
+```bash
+docker compose up -d
+```
+
+In a PowerShell session, configure Redis for shared answer-cache invalidation and start the worker:
+
+```powershell
+$env:REDIS_URL = "redis://localhost:6379/0"
+python -m src.infra.kafka_worker
+```
+
+The defaults connect to Kafka at `localhost:9092`, consume `repo.ingest.requested` in group `rag-ingestion-workers`, and publish status to `repo.ingest.status`. Override these with `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_INGEST_REQUEST_TOPIC`, `KAFKA_INGEST_STATUS_TOPIC`, and `KAFKA_CONSUMER_GROUP` as needed. `REDIS_URL` should point to the same Redis instance used by the API so ingestion invalidates its cached answers; if Redis is unavailable or unset, each process falls back to its own in-memory cache.
+
+In another terminal, send a sample job (replace the URL with a repository you can index):
+
+```bash
+python -m src.infra.kafka_test_producer --repo-id shop-api --repo-url https://github.com/OWNER/REPOSITORY
+```
+
+The producer prints the Kafka partition and offset for the submitted request. The worker prints the final status event; other consumers can read that JSON from `repo.ingest.status`. The worker disables automatic offset commits and commits after processing and publishing status. A crash after indexing but before the commit can cause the job to run again, so treat ingestion as at-least-once. Kafka/Redis are local development services in the supplied Compose file, not a production security or availability setup.
 
 ## Common workflows
 
@@ -233,6 +261,10 @@ src/
     generator.py             Cited answer generation
   agent/
     rag_graph.py             LangGraph corrective retrieval workflow
+  infra/
+    cache.py                 Redis answer cache with in-memory fallback
+    kafka_worker.py          Asynchronous repository ingestion consumer
+    kafka_test_producer.py   CLI producer for ingestion requests
   evaluation/
     runner.py                Retrieval evaluation CLI
     metrics.py               Retrieval metrics
