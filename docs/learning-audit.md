@@ -256,3 +256,35 @@ The worker currently has no dead-letter topic, retry/backoff policy, schema/vers
 ### Verification
 
 Reviewed `src/infra/kafka_worker.py`, `src/infra/kafka_test_producer.py`, `src/infra/cache.py`, `docker-compose.yml`, and the related tests to document the implemented flow. No tests, Docker services, Kafka broker, or live ingestion were run while making this documentation update.
+
+## 2026-12-10 - Full-stack Docker setup with MySQL
+
+### What changed
+
+- `docker-compose.yml` now defines MySQL 8, Redis, Kafka, the FastAPI service, its Kafka ingestion worker, and an AuthRagServer service built from a configurable sibling repository path (`AUTH_SERVER_PATH`, defaulting to `../AuthRagServer`).
+- `infra/mysql/init.sql` initializes `auth_db` and `core_db` with user/role, repository, and chat-message tables. Compose publishes MySQL on host port 3307 and adds health checks and named data volumes for the stateful services.
+- The API and worker use Compose service names for Redis and Kafka and share Chroma and FastEmbed cache volumes. The README documents environment setup, building and starting the stack, health checks, ports, logs, and shutdown commands.
+- The Docker build installs Python dependencies from the cleaned `requirements.txt`; the image includes Git and build tools, runs as a non-root user, and defines an API health check.
+
+### Why
+
+The project needed a repeatable local setup that starts its AI API and ingestion infrastructure alongside the authentication service and its relational database, without requiring each service's language toolchain on the host.
+
+### How it works
+
+Compose builds the auth service from the sibling checkout and builds one Python image used by both the API and Kafka worker. Health-based dependencies delay the auth service until MySQL is ready and the worker until the API, Redis, and Kafka have started. Named volumes retain MySQL, Redis, Kafka, Chroma, and FastEmbed data across container recreation. MySQL's initialization script runs when its data directory is first created; changing the script does not automatically migrate an existing volume.
+
+### What I learned
+
+- Containers connect to one another through Compose service DNS names and internal ports, while host tools use published ports such as 3307 for MySQL and 9092 for Kafka.
+- Sharing the Chroma volume lets the API and worker access the same index, and shared Redis lets worker-side cache invalidation reach the API.
+- Container startup order alone does not mean a dependency is ready; health checks make readiness conditions explicit.
+- Named volumes preserve state through `docker compose down`; `docker compose down -v` removes it and resets the local data.
+
+### Limitations and next steps
+
+The guide requires Docker Desktop and a separate AuthRagServer checkout in the expected relative path unless `AUTH_SERVER_PATH` is set. The supplied database credentials and unauthenticated local infrastructure ports are development settings. The MySQL script provides first-start schema creation, not ongoing schema migrations. Validate the full startup on a clean machine and consider production credentials, network security, and migration tooling before deployment.
+
+### Verification
+
+Reviewed `docker-compose.yml`, `Dockerfile`, `requirements.txt`, `infra/mysql/init.sql`, and the README startup guide against the documented service topology. No Docker build, container startup, health check, or test suite was run while recording this entry.
