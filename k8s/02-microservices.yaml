@@ -1,0 +1,251 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: chroma-pvc
+  namespace: devrag
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# 1. AUTH SERVER (Spring Authorization Server :9000)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-server
+  namespace: devrag
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auth-server
+  template:
+    metadata:
+      labels:
+        app: auth-server
+    spec:
+      containers:
+        - name: auth-server
+          image: devrag-auth-server:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9000
+          envFrom:
+            - configMapRef: { name: devrag-config }
+            - secretRef: { name: devrag-secrets }
+          env:
+            - name: APP_JWT_PRIVATE_KEY_PATH
+              value: "/run/secrets/rsa/private.pem"
+            - name: APP_JWT_PUBLIC_KEY_PATH
+              value: "/run/secrets/rsa/public.pem"
+          volumeMounts:
+            - name: rsa-keys
+              mountPath: /run/secrets/rsa
+              readOnly: true
+          readinessProbe:
+            httpGet: { path: /api/auth/health, port: 9000 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/auth/health, port: 9000 }
+            initialDelaySeconds: 35
+            periodSeconds: 20
+          resources:
+            requests: { cpu: "200m", memory: "384Mi" }
+            limits: { cpu: "800m", memory: "768Mi" }
+      volumes:
+        - name: rsa-keys
+          secret:
+            secretName: auth-rsa-keys
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-server
+  namespace: devrag
+spec:
+  selector:
+    app: auth-server
+  ports:
+    - port: 9000
+      targetPort: 9000
+---
+# 2. CORE BACKEND (Spring Boot Resource Server :8080)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: core-backend
+  namespace: devrag
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: core-backend
+  template:
+    metadata:
+      labels:
+        app: core-backend
+    spec:
+      containers:
+        - name: core-backend
+          image: devrag-core-backend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef: { name: devrag-config }
+            - secretRef: { name: devrag-secrets }
+          readinessProbe:
+            httpGet: { path: /api/health, port: 8080 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/health, port: 8080 }
+            initialDelaySeconds: 35
+            periodSeconds: 20
+          resources:
+            requests: { cpu: "250m", memory: "384Mi" }
+            limits: { cpu: "1000m", memory: "768Mi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: core-backend
+  namespace: devrag
+spec:
+  selector:
+    app: core-backend
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+# 3. FASTAPI RAG AI SERVICE (:8000)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-ai-api
+  namespace: devrag
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rag-ai-api
+  template:
+    metadata:
+      labels:
+        app: rag-ai-api
+    spec:
+      containers:
+        - name: rag-ai-api
+          image: devrag-ai:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef: { name: devrag-config }
+            - secretRef: { name: devrag-secrets }
+          volumeMounts:
+            - name: chroma-storage
+              mountPath: /app/chroma_db
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits: { cpu: "1000m", memory: "1536Mi" }
+      volumes:
+        - name: chroma-storage
+          persistentVolumeClaim:
+            claimName: chroma-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-ai-api
+  namespace: devrag
+spec:
+  selector:
+    app: rag-ai-api
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
+# 4. KAFKA INGESTION WORKER (Python)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-kafka-worker
+  namespace: devrag
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rag-kafka-worker
+  template:
+    metadata:
+      labels:
+        app: rag-kafka-worker
+    spec:
+      containers:
+        - name: rag-kafka-worker
+          image: devrag-ai:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "src.infra.kafka_worker"]
+          envFrom:
+            - configMapRef: { name: devrag-config }
+            - secretRef: { name: devrag-secrets }
+          volumeMounts:
+            - name: chroma-storage
+              mountPath: /app/chroma_db
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits: { cpu: "1000m", memory: "1536Mi" }
+      volumes:
+        - name: chroma-storage
+          persistentVolumeClaim:
+            claimName: chroma-pvc
+---
+# 5. REACT + NGINX FRONTEND (:80)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: devrag
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+    spec:
+      containers:
+        - name: frontend
+          image: devrag-frontend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+          resources:
+            requests: { cpu: "50m", memory: "64Mi" }
+            limits: { cpu: "200m", memory: "128Mi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: devrag
+spec:
+  selector:
+    app: frontend
+  ports:
+    - port: 80
+      targetPort: 80

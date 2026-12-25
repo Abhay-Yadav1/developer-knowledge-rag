@@ -1,0 +1,63 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: devrag-ingress
+  namespace: devrag
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: devrag.local
+      http:
+        paths:
+          - path: /oauth2
+            pathType: Prefix
+            backend:
+              service:
+                name: auth-server
+                port: { number: 9000 }
+          - path: /api/auth
+            pathType: Prefix
+            backend:
+              service:
+                name: auth-server
+                port: { number: 9000 }
+          - path: /login
+            pathType: Prefix
+            backend:
+              service:
+                name: auth-server
+                port: { number: 9000 }
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: core-backend
+                port: { number: 8080 }
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port: { number: 80 }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: core-backend-hpa
+  namespace: devrag
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: core-backend
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

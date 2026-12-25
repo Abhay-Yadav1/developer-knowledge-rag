@@ -1,6 +1,6 @@
 services:
   # ==========================================
-  # INFRASTRUCTURE LAYER
+  # 1. INFRASTRUCTURE LAYER
   # ==========================================
   mysql:
     image: mysql:8.0
@@ -62,7 +62,7 @@ services:
       start_period: 15s
 
   # ==========================================
-  # APPLICATION MICROSERVICES
+  # 2. BACKEND MICROSERVICES
   # ==========================================
   auth-server:
     build:
@@ -72,14 +72,17 @@ services:
     ports:
       - "9000:9000"
     environment:
-      # Docker network ke andar MySQL service name `mysql` aur internal port `3306` hai
       MYSQL_HOST: mysql
       MYSQL_PORT: 3306
       MYSQL_USER: root
       MYSQL_PASSWORD: rootpassword
-      # Issuer localhost:9000 hi rahega taaki local Core Backend & Browser token verify kar sakein
       AUTH_ISSUER_URI: http://localhost:9000
       FRONTEND_URL: http://localhost:5173
+      APP_JWT_PRIVATE_KEY_PATH: /run/secrets/private.pem
+      APP_JWT_PUBLIC_KEY_PATH: /run/secrets/public.pem
+      APP_JWT_KEY_ID: devrag-rsa-key-1
+    volumes:
+      - ${AUTH_SERVER_PATH:-../AuthRagServer}/keys:/run/secrets:ro  
     depends_on:
       mysql:
         condition: service_healthy
@@ -118,6 +121,8 @@ services:
     volumes:
       - chroma_data:/app/chroma_db
       - fastembed_cache:/home/appuser/.cache/fastembed
+    healthcheck:
+      disable: true
     depends_on:
       rag-ai-api:
         condition: service_started
@@ -125,6 +130,58 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+    restart: unless-stopped
+
+  core-backend:
+    build:
+      context: ${CORE_BACKEND_PATH:-../ragcorebackend/ragcorebackend}
+      dockerfile: Dockerfile
+    container_name: rag-core-backend
+    ports:
+      - "8080:8080"
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_USER: root
+      MYSQL_PASSWORD: rootpassword
+      AUTH_JWKS_URI: http://auth-server:9000/oauth2/jwks
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      AI_SERVICE_URL: http://rag-ai-api:8000
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY:-dev-secret-key}
+      FRONTEND_URL: http://localhost:5173
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      auth-server:
+        condition: service_started
+      rag-ai-api:
+        condition: service_started
+    restart: unless-stopped
+
+  # ==========================================
+  # 3. FRONTEND (REACT + NGINX)
+  # ==========================================
+  frontend:
+    build:
+      context: ${FRONTEND_PATH:-../rag-frontend}
+      dockerfile: Dockerfile
+      args:
+        VITE_AUTH_SERVER_URL: http://localhost:9000
+        VITE_CORE_API_URL: http://localhost:8080
+        VITE_OAUTH_CLIENT_ID: rag-web-client
+        VITE_OAUTH_REDIRECT_URI: http://localhost:5173/auth/callback
+    container_name: rag-frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - auth-server
+      - core-backend
     restart: unless-stopped
 
 volumes:
