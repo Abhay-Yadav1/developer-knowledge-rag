@@ -79,7 +79,7 @@ metadata:
   name: core-backend
   namespace: devrag
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: core-backend
@@ -219,7 +219,7 @@ metadata:
   name: frontend
   namespace: devrag
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: frontend
