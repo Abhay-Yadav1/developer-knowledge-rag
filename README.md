@@ -1,377 +1,243 @@
-# Developer Knowledge & Codebase Assistant
+# Developer Knowledge RAG — Multi-Tenant Codebase Q&A SaaS
 
-A local retrieval-augmented generation (RAG) pipeline for searching software documentation and source code. It indexes repository text into Chroma, retrieves relevant chunks with file and line metadata, and optionally uses Groq to produce cited answers.
+A production-grade, multi-tenant **Retrieval-Augmented Generation (RAG)** microservices platform that lets developers index public Git repositories asynchronously and ask technical questions with **clickable file & line-level GitHub citations**.
 
-## Features
+Built across **Java 21 (Spring Boot 3.5)**, **Python 3.11 (FastAPI + LangGraph)**, and **React + TypeScript (Tailwind v4)**, orchestrated with **Docker Compose** and **Kubernetes**.
 
-- **Local indexing:** persistent Chroma database with FastEmbed vectors.
-- **Source-aware chunks:** file paths and inclusive line ranges retained for citations.
-- **Flexible retrieval:** cosine filtering, lexical reranking, MMR, BM25 hybrid search, and RAG Fusion.
-- **Grounded answers:** Groq generation with numbered evidence citations and explicit refusal behavior.
-- **Corrective retrieval:** optional LangGraph workflow that rewrites a failed query and retries once or more.
-- **Retrieval evaluation:** hit rate, MRR, precision, refusal accuracy, threshold sweep, and report comparison.
+---
 
-## Quick start
+## System Architecture
 
-### 1. Create a virtual environment
+```mermaid
+flowchart TB
+    Browser["Browser (React + TypeScript + Tailwind v4)"]
 
-```bash
-python -m venv .venv
+    subgraph Edge["Frontend Layer"]
+        FE["rag-frontend (Nginx SPA :5173)"]
+    end
 
-# Windows PowerShell
-.venv\Scripts\Activate.ps1
+    subgraph Auth["Identity & Access Layer"]
+        AS["AuthRagServer (Spring Auth Server :9000)<br/>OAuth2 PKCE + RS256 JWT + JWKS"]
+        AuthDB[("MySQL 8 — auth_db")]
+    end
 
-# macOS/Linux
-# source .venv/bin/activate
+    subgraph Core["Application Orchestration Layer"]
+        CB["RagCoreBackend (Spring Boot 3.5 + MyBatis :8080)<br/>JWT Verification + Ownership + Rate Limiting"]
+        CoreDB[("MySQL 8 — core_db")]
+    end
+
+    subgraph Async["Event & Cache Infrastructure"]
+        Kafka["Apache Kafka (KRaft :9092 / :29092)<br/>repo.ingest.requested / repo.ingest.status"]
+        Redis[("Redis 7 (:6379)<br/>Daily Quota + Answer Cache")]
+    end
+
+    subgraph AI["AI & Vector Microservices"]
+        API["rag-ai-api (FastAPI + LangGraph CRAG :8000)<br/>X-API-Key Protected"]
+        Worker["rag-kafka-worker (Python Async Worker)<br/>Shallow Clone -> Chunk -> FastEmbed"]
+        Chroma[("ChromaDB<br/>Isolated Repo Collections")]
+        Groq["Groq LLM API"]
+    end
+
+    Browser -->|HTTPS / OAuth2 PKCE| FE
+    Browser -->|Login & Token Exchange| AS
+    Browser -->|Bearer RS256 JWT| CB
+
+    AS --> AuthDB
+    CB -->|Fetch Public Key /oauth2/jwks| AS
+    CB --> CoreDB
+    CB -->|Atomic INCR Rate Limit| Redis
+    CB -->|Publish Ingest Event| Kafka
+    Kafka -->|Consume Status Event| CB
+    CB -->|POST /ask + X-API-Key| API
+
+    Kafka -->|Consume Ingest Event| Worker
+    Worker -->|Publish READY/FAILED| Kafka
+    Worker -->|Write Embeddings| Chroma
+
+    API -->|Check/Write Answer Cache| Redis
+    API -->|Vector Search| Chroma
+    API -->|Corrective RAG Synthesis| Groq
 ```
 
-### 2. Install dependencies
+---
 
-```bash
-python -m pip install -r requirements.txt
-python -m pip install groq langgraph
-python -m pip install kafka-python
-```
+## Key Engineering Highlights
 
-Groq and LangGraph are only needed for answer generation and corrective retrieval. `kafka-python` is only needed for the asynchronous Kafka ingestion worker and test producer. Indexing and retrieval testing do not require an API key.
+* **Zero-Secret Browser Auth (OAuth2 + PKCE + RS256):** Dedicated `AuthRagServer` issues asymmetric RS256 JWTs backed by persistent PEM keys and a public `/oauth2/jwks` endpoint. The React SPA uses Web Crypto API PKCE (`S256`) with zero client secrets in browser memory.
+* **Strict Multi-Tenant Isolation:**
+  * Separate MySQL schemas (`auth_db` and `core_db`) prevent cross-service table coupling.
+  * Every Core Backend SQL query filters by `user_id` extracted exclusively from the verified JWT—never from request bodies.
+  * Every indexed repository lives in its own isolated ChromaDB collection (`repo_<uuid>`).
+* **Event-Driven Async Ingestion (Apache Kafka):** Submitting a repository returns `202 Accepted` immediately while publishing to `repo.ingest.requested`. The Python worker performs shallow `git clone`, code chunking, and FastEmbed vectorization, then emits `READY`/`FAILED` stats back on `repo.ingest.status` for Spring Boot to persist in MySQL.
+* **Corrective RAG + Distributed Caching:** FastAPI runs a LangGraph retrieval/grading/synthesis flow backed by Groq LLM and `RedisAnswerCache` (delivering sub-100ms repeat responses), while Spring Boot enforces per-user daily ask quotas using atomic Redis `INCR` + 24h TTL (`429 Too Many Requests`).
+* **Cross-Language Resilience:** Kafka messages use plain JSON over `StringSerializer`/`StringDeserializer` + Jackson `ObjectMapper` to avoid Java-specific `__TypeId__` coupling between Spring Boot and Python.
 
-FastEmbed downloads `BAAI/bge-small-en-v1.5` the first time it is used and caches it locally.
+---
 
-### 3. Set the Groq API key
+## Services & Port Map
 
-Create a `.env` file in the project root:
+| Service | Tech Stack | Host Port | Responsibility |
+| :--- | :--- | :--- | :--- |
+| **`rag-frontend`** | React, TypeScript, Vite, Tailwind v4, Nginx | `5173` | PKCE login, repo dashboard with auto-polling, chat UI with clickable GitHub line citations |
+| **`rag-auth-server`** | Java 21, Spring Boot 3.5.12, Spring Authorization Server | `9000` | User registration, OAuth2 PKCE issuance, RS256 JWKS endpoint |
+| **`rag-core-backend`** | Java 21, Spring Boot 3.5.12, MyBatis 3.0.5, Spring Kafka | `8080` | Resource Server, repo CRUD, chat persistence, Redis rate limiting, FastAPI `RestClient` |
+| **`rag-ai-api`** | Python 3.11, FastAPI, LangGraph, FastEmbed, ChromaDB, Groq | `8000` | Internal RAG Q&A API (`/ask`, `/health`) protected by `X-API-Key` |
+| **`rag-kafka-worker`** | Python 3.11, `kafka-python`, FastEmbed, ChromaDB | — | Async Git cloning, code splitting, embedding, and status publishing |
+| **`rag-mysql`** | MySQL 8.0 | `3307` | Hosts isolated `auth_db` and `core_db` schemas |
+| **`rag-redis`** | Redis 7 Alpine | `6379` | Per-user daily ask rate limiting & distributed RAG answer cache |
+| **`rag-kafka`** | Apache Kafka (KRaft mode) | `9092` | Async ingestion event backbone (`repo.ingest.requested` / `repo.ingest.status`) |
 
-```dotenv
-GROQ_API_KEY=your_groq_api_key
-```
+---
 
-Alternatively, set `GROQ_API_KEY` in your shell. Never commit `.env` or credentials.
+## Project Repositories
 
-### 4. Index a repository
+Clone all four repositories (recommended under the same parent directory, or override paths in `.env`):
 
-```bash
-python -m src.ingestion.indexer "path/to/repository" --db chroma_db
-```
+1. `developer-knowledge-rag` — FastAPI AI service, Kafka worker, MySQL `init.sql`, `docker-compose.yml`, and `k8s/` manifests
+2. `AuthRagServer` — Spring Authorization Server
+3. `RagCoreBackend` — Spring Boot + MyBatis Core API
+4. `rag-frontend` — React + TypeScript + Tailwind SPA
 
-Windows example:
+---
 
-```powershell
-python -m src.ingestion.indexer "C:\path\to\repository" --db chroma_db
-```
+## Quick Start: Docker Compose (Any Laptop)
 
-Indexing rebuilds the selected database by default. This removes stale chunks for changed or deleted files.
-
-### 5. Ask a question
-
-```bash
-python ask.py "How does authentication work?"
-```
-
-The answer uses `chroma_db` and the default `BAAI/bge-small-en-v1.5` embedding model. Verify any displayed source path and line range before relying on a citation.
-
-### 6. Run the HTTP API (GitHub repository workflow)
-
-The API supports ingesting a public GitHub, GitLab, or Bitbucket repository and then asking questions against its isolated collection. Start the service from the project root:
-
-```bash
-python -m uvicorn src.api.app:app --reload --port 8000
-```
-
-The default development API key is `dev-secret-key`. For anything beyond local development, set `INTERNAL_API_KEY` in the environment (or `.env`) and send it in the `X-API-Key` header. Swagger UI is available at `http://127.0.0.1:8000/docs`.
-
-First ingest the repository. Use a short unique `repo_id` of your choice (for example `shop-api`); it is an identifier, **not** the GitHub URL or a local folder path. Put the public HTTPS repository URL in `repo_url`:
-
-```bash
-curl -X POST http://127.0.0.1:8000/ingest \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: dev-secret-key" \
-  -d '{"repo_id":"shop-api","repo_url":"https://github.com/OWNER/REPOSITORY"}'
-```
-
-Then use the same `repo_id` when asking:
-
-```bash
-curl -X POST http://127.0.0.1:8000/ask \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: dev-secret-key" \
-  -d '{"repo_id":"shop-api","question":"How does SQL validation work?","max_retries":1}'
-```
-
-Swagger UI can do the same: authorize with the API key, call `/ingest`, then call `/ask` with the matching `repo_id`. The `/ask` endpoint alone does not clone or index a repository; if that ID has not been ingested, it returns 404. The API's `/ingest` endpoint accepts public HTTPS Git URLs. To index a local desktop folder, use the CLI workflow above, then ask through `ask.py`; a local path is not accepted as the API's `repo_url`.
-
-Each `repo_id` maps to a sanitized Chroma collection name, so use the same ID for re-ingestion and questions. Sanitization replaces unsupported characters and may cause two different IDs to map to the same collection; prefer simple unique IDs containing letters, digits, `_`, or `-`. Re-ingesting an ID replaces that collection's indexed content and clears its cached answers.
-
-### 7. Queue repository ingestion with Kafka
-
-The optional Kafka worker consumes JSON jobs from `repo.ingest.requested`, indexes each public HTTPS Git repository into a collection for its `repo_id`, clears that repository's cached answers, and publishes a `READY` or `FAILED` event to `repo.ingest.status`. It can run alongside the HTTP API; the Compose file starts Redis and Kafka, not the API or worker.
-
-Start the local Redis and single-node Kafka services:
-
-```bash
-docker compose up -d
-```
-
-In a PowerShell session, configure Redis for shared answer-cache invalidation and start the worker:
-
-```powershell
-$env:REDIS_URL = "redis://localhost:6379/0"
-python -m src.infra.kafka_worker
-```
-
-The defaults connect to Kafka at `localhost:9092`, consume `repo.ingest.requested` in group `rag-ingestion-workers`, and publish status to `repo.ingest.status`. Override these with `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_INGEST_REQUEST_TOPIC`, `KAFKA_INGEST_STATUS_TOPIC`, and `KAFKA_CONSUMER_GROUP` as needed. `REDIS_URL` should point to the same Redis instance used by the API so ingestion invalidates its cached answers; if Redis is unavailable or unset, each process falls back to its own in-memory cache.
-
-In another terminal, send a sample job (replace the URL with a repository you can index):
-
-```bash
-python -m src.infra.kafka_test_producer --repo-id shop-api --repo-url https://github.com/OWNER/REPOSITORY
-```
-
-The producer prints the Kafka partition and offset for the submitted request. The worker prints the final status event; other consumers can read that JSON from `repo.ingest.status`. The worker disables automatic offset commits and commits after processing and publishing status. A crash after indexing but before the commit can cause the job to run again, so treat ingestion as at-least-once. Kafka/Redis are local development services in the supplied Compose file, not a production security or availability setup.
-
-## Common workflows
-
-### Search an existing index
-
-Add `--query` to preview retrieval results while indexing, or use `--no-index` to search without rebuilding:
-
-```bash
-python -m src.ingestion.indexer "path/to/repository" --db chroma_db --no-index --query "password reset" --k 5
-```
-
-The `repo` argument is still required with `--no-index`.
-
-### Inspect retrieval scores
-
-```bash
-python -m src.retrieval.retriever "How does authentication work?" --db chroma_db --k 5 --min-score 0.65
-```
-
-The default threshold is a starting point. Use this command to inspect real cosine scores for your repository, model, and questions.
-
-### Enable retrieval strategies
-
-```bash
-# Diversify selected chunks
-python ask.py "How does authentication work?" --mmr
-
-# Combine vector search with BM25
-python ask.py "How does authentication work?" --hybrid
-
-# Combine strategies and rewrite/retry failed retrievals
-python ask.py "Where is graph state defined?" --hybrid --mmr --agent --max-retries 2
-```
-
-`--agent` rewrites the query only after a retrieval attempt finds no chunks above the threshold. It refuses after the configured retry limit.
-
-### Use the no-download demo embedder
-
-```bash
-python -m src.ingestion.indexer "path/to/repository" --db demo_db --demo-embedder --query "reset a user password"
-```
-
-The hashing embedder is lexical and not semantic. Every search against a demo index must use `--demo-embedder` with the same database:
-
-```bash
-python -m src.retrieval.retriever "password reset" --db demo_db --demo-embedder
-```
-
-## Python API
-
-```python
-from src.ingestion.embedder import FastEmbedEmbedder
-from src.ingestion.indexer import index_repository
-from src.ingestion.vector_store import VectorStore
-from src.retrieval.retriever import Retriever, format_context
-
-embedder = FastEmbedEmbedder()
-store = VectorStore("chroma_db", embedding_model=embedder.name)
-index_repository("path/to/repository", embedder, store)
-
-result = Retriever(embedder, store).retrieve("How does authentication work?")
-print(format_context(result) if result.found else "No relevant chunks found.")
-```
-
-Always use the same embedding model for indexing and searching.
-
-## Evaluation
-
-The question file is a JSON object with a non-empty `questions` array. Each question has:
-
-```json
-{
-  "id": "auth-1",
-  "question": "How does authentication work?",
-  "expected_files": ["src/auth.py"],
-  "category": "code"
-}
-```
-
-Paths are relative to the indexed repository. An empty `expected_files` array marks an unanswerable question. See [the sample question set](evaluation/questions_intelligent_db_query_agent.json).
-
-Run retrieval evaluation:
-
-```bash
-python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --min-score 0.65 --output results.json
-```
-
-Optional strategies:
-
-```bash
-python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --hybrid --mmr --output results/hybrid_mmr.json
-python -m src.evaluation.runner evaluation/questions_intelligent_db_query_agent.json --db chroma_db --k 5 --multi-query --output results/multi_query.json
-```
-
-Multi-query evaluation requires `GROQ_API_KEY`.
-
-The report includes hit rate at 1, 3, and k; MRR; precision at k; refusal accuracy; and a threshold sweep. Compare two saved reports with:
-
-```bash
-python -m src.evaluation.compare evaluation/results/baseline.json evaluation/results/path_header.json
-```
-
-Saved reports in [evaluation/results/](evaluation/results/) are calibration examples for a particular repository, index, and question set, not general performance guarantees.
-
-## Tests
-
-```bash
-pytest
-```
-
-The suite uses temporary repositories and the hashing embedder, so it does not require FastEmbed downloads or Groq access.
-
-## Project layout
-
-```text
-ask.py                       Question-answering CLI
-src/
-  ingestion/
-    file_discovery.py        Discover eligible repository files
-    loader.py                Safely read text files
-    chunker.py               Create line-aware chunks
-    embedder.py              FastEmbed and hashing embedders
-    vector_store.py          Persistent Chroma storage
-    indexer.py               Indexing CLI
-    service.py               Local/Git URL ingestion helpers for the API
-  api/
-    app.py                   FastAPI /health, /ingest, and /ask endpoints
-  retrieval/
-    retriever.py             Dense, MMR, hybrid, and multi-query retrieval
-    bm25.py                  In-memory sparse retrieval and RRF
-    multi_query.py           Groq query expansion
-    generator.py             Cited answer generation
-  agent/
-    rag_graph.py             LangGraph corrective retrieval workflow
-  infra/
-    cache.py                 Redis answer cache with in-memory fallback
-    kafka_worker.py          Asynchronous repository ingestion consumer
-    kafka_test_producer.py   CLI producer for ingestion requests
-  evaluation/
-    runner.py                Retrieval evaluation CLI
-    metrics.py               Retrieval metrics
-    compare.py               Compare saved reports
-tests/                       Unit and integration tests
-evaluation/                  Question sets and saved reports
-docs/                        Architecture and implementation notes
-```
-
-## Design notes
-
-- [Architecture](docs/module-1-architecture.md)
-- [Chunking](docs/module-2-chunking.md)
-- [RAG implementation reference](docs/Rag_implementation.md)
-- [Learning and code change audit](docs/learning-audit.md)
-
-### Ingestion and indexing
-
-Supported text extensions are `.java`, `.py`, `.md`, `.txt`, `.yml`, and `.yaml`. Discovery skips common generated folders, symlinks, and secret-like filenames.
-
-Load limits reject files over 1 MB, null-byte files, unreadable UTF-8 files, and unreadable symlinks. Chunks use a 1,000-character limit with a two-line overlap and prefer blank-line boundaries.
-
-Filename filtering is not a complete secret scanner. Review repository contents and discovery rules before indexing.
-
-### Current limitations
-
-- Indexes are rebuilt rather than incrementally updated.
-- The BM25 index is recreated in memory for hybrid retrieval.
-- The default lexical tokenizer is intentionally lightweight.
-- Retrieval quality depends on the embedding model, repository, chunking, and threshold.
-
-## Running the Full Stack with Docker (Any Laptop)
-
-This setup spins up all 6 services (**MySQL 8**, **Redis**, **Apache Kafka**, **AuthRagServer**, **FastAPI RAG Service**, and **Kafka Ingestion Worker**) with zero local Python/Java/Maven setup required.
+Run the entire 8-container stack with zero local Java, Maven, Python, or Node setup.
 
 ### Prerequisites
-* **Docker Desktop** installed and running (green "Engine running" status).
-* Both repositories cloned locally:
-  * `developer-knowledge-rag`
-  * `AuthRagServer`
+* **Docker Desktop** installed and running.
+* A free **Groq API Key**.
 
-### 1. Pull Latest Changes (Both Repos)
-```powershell
-cd path\to\AuthRagServer
-git pull
+### 1. Generate Persistent RSA Keys (One-Time per Machine)
+Inside `AuthRagServer` (use Git Bash on Windows or any Linux/macOS shell):
 
-cd path\to\developer-knowledge-rag
-git pull
+```bash
+mkdir -p keys
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out keys/private.pem
+openssl rsa -pubout -in keys/private.pem -out keys/public.pem
 ```
+*(Ensure `keys/` is listed in both `.gitignore` and `.dockerignore`.)*
 
-### 2. Create `.env` in `developer-knowledge-rag`
-Create a `.env` file in the root of `developer-knowledge-rag` (this file is gitignored and must exist on each machine):
+### 2. Configure Environment Variables
+Create a `.env` file in the root of `developer-knowledge-rag` (this file is gitignored):
 
 ```env
 GROQ_API_KEY=gsk_your_actual_groq_api_key
 INTERNAL_API_KEY=dev-secret-key
-# Optional: set this if AuthRagServer is not in ../AuthRagServer (use forward slashes)
+
+# Paths to sibling repos (use forward slashes on Windows)
 AUTH_SERVER_PATH=../AuthRagServer
+CORE_BACKEND_PATH=../RagCoreBackend
+FRONTEND_PATH=../rag-frontend
 ```
 
-### 3. Build and Start All Services
-Run from inside `developer-knowledge-rag`:
+### 3. Build & Launch All 8 Containers
+Run inside `developer-knowledge-rag`:
 
 ```powershell
-# First time on a machine (or after code/Dockerfile changes)
+# First run or after Dockerfile/code changes
 docker compose up -d --build
 
-# Normal daily start (no rebuild needed)
+# Daily start (reuses existing images & persistent volumes)
 docker compose up -d
 ```
 
-### 4. Verify Services & Health Checks
-Wait ~15–20 seconds after startup, then verify:
+### 4. Verify Stack Health
+Wait ~20 seconds after startup, then verify:
 
 ```powershell
-# Check all 6 containers are Up
 docker ps
-
-# Verify Auth Server (Port 9000)
 curl.exe http://localhost:9000/api/auth/health
-
-# Verify FastAPI AI Service + Redis Cache (Port 8000)
+curl.exe http://localhost:9000/oauth2/jwks
+curl.exe http://localhost:8080/api/health
 curl.exe http://localhost:8000/health
-
-# Verify MySQL schemas (auth_db & core_db on host port 3307)
-docker exec -it rag-mysql mysql -u root -prootpassword -e "SHOW TABLES FROM auth_db; SHOW TABLES FROM core_db;"
 ```
 
-### 5. Useful Management Commands
+Open **`http://localhost:5173`** in your browser $\rightarrow$ **Create Account** $\rightarrow$ **Sign In with DevRAG SSO** $\rightarrow$ **Add Repo** $\rightarrow$ **Ask Questions**.
+
+### 5. Lifecycle Commands
 ```powershell
-# View logs for a specific service
-docker logs -f rag-auth-server
-docker logs -f rag-ai-api
+# Stream logs for any service
+docker logs -f rag-core-backend
 docker logs -f rag-kafka-worker
 
-# Stop all containers (keeps MySQL, Redis, ChromaDB, and FastEmbed volumes intact)
+# Stop all containers (preserves MySQL, Redis, ChromaDB, and FastEmbed volumes)
 docker compose down
 
-# Stop and wipe all database/cache volumes (fresh reset)
+# Stop and wipe all volumes (clean slate)
 docker compose down -v
 ```
 
-### Service Port Map
-| Service | Host Port | Notes |
-| :--- | :--- | :--- |
-| **AuthRagServer** | `9000` | OAuth2 / OIDC Auth Server (`/oauth2/jwks`, `/api/auth/register`) |
-| **FastAPI AI API** | `8000` | Multi-tenant RAG API (`/ask`, `/ingest`, Swagger at `/docs`) |
-| **MySQL 8** | `3307` | Hosts isolated `auth_db` and `core_db` schemas (`root` / `rootpassword`) |
-| **Redis 7** | `6379` | Distributed answer cache & rate limiting |
-| **Apache Kafka** | `9092` | Async repo ingestion (`repo.ingest.requested` / `repo.ingest.status`) |
+---
+
+## Kubernetes Deployment (`k8s/`)
+
+Production-style manifests live in `developer-knowledge-rag/k8s/`:
+
+* `00-namespace-config.yaml` — `devrag` Namespace, `devrag-config` ConfigMap, `devrag-secrets` template, and `mysql-init-sql` ConfigMap
+* `01-infra.yaml` — MySQL 8 (+ `5Gi` PVC), Redis 7, Apache Kafka KRaft
+* `02-microservices.yaml` — All 5 app Deployments & Services with liveness/readiness probes, resource requests/limits, and `chroma-pvc`
+* `03-ingress-hpa.yaml` — NGINX Ingress routing + HorizontalPodAutoscaler (`2–5` replicas at 70% CPU) for `core-backend`
+
+### Local Cluster Deployment (Docker Desktop Kubernetes / Minikube)
+
+```powershell
+# 1. Create namespace & mount persistent RSA keys as a Kubernetes Secret
+kubectl create namespace devrag
+kubectl create secret generic auth-rsa-keys -n devrag `
+  --from-file=private.pem=path/to/AuthRagServer/keys/private.pem `
+  --from-file=public.pem=path/to/AuthRagServer/keys/public.pem
+
+# 2. Tag local Docker Compose images for K8s
+docker tag developer-knowledge-rag-auth-server:latest devrag-auth-server:latest
+docker tag developer-knowledge-rag-core-backend:latest devrag-core-backend:latest
+docker tag developer-knowledge-rag-frontend:latest devrag-frontend:latest
+
+# 3. Update secrets locally (never commit real keys), then apply manifests
+kubectl apply -f k8s/
+kubectl get pods,svc,pvc,hpa -n devrag
+```
+
+To test locally without an Ingress controller, run port-forwards in separate terminals:
+```powershell
+kubectl port-forward -n devrag svc/auth-server 9000:9000
+kubectl port-forward -n devrag svc/core-backend 8080:8080
+kubectl port-forward -n devrag svc/frontend 5173:80
+```
+
+To tear down the cluster and free laptop resources:
+```powershell
+kubectl delete namespace devrag
+```
+
+---
+
+## Core API Reference
+
+### AuthRagServer (`:9000`)
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/api/auth/register` | Public | Register a new user in `auth_db` (`BCrypt`) |
+| `GET` | `/oauth2/authorize` | Session | OAuth2 Authorization Code + PKCE entry point |
+| `POST` | `/oauth2/token` | PKCE / Basic | Exchange code for RS256 JWT access token |
+| `GET` | `/oauth2/jwks` | Public | Publish RSA public keys for stateless JWT verification |
+| `GET` | `/api/auth/health` | Public | Liveness/readiness health probe |
+
+### RagCoreBackend (`:8080`)
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/me` | Bearer JWT | Decoded user claims (`userId`, `fullName`, `roles`) |
+| `POST` | `/api/repos` | Bearer JWT | Create repo (`INDEXING`) & emit Kafka ingest event (`202 Accepted`) |
+| `GET` | `/api/repos` | Bearer JWT | List current user's repositories and indexing metrics |
+| `DELETE` | `/api/repos/{repoId}` | Bearer JWT | Delete owned repository and cascade chat history |
+| `POST` | `/api/repos/{repoId}/ask` | Bearer JWT | Check ownership & Redis quota, call FastAPI RAG, persist Q&A |
+| `GET` | `/api/repos/{repoId}/messages` | Bearer JWT | Retrieve persisted Q&A history and source citations |
+| `GET` | `/api/quota` | Bearer JWT | Current user's Redis daily ask quota (`usedToday` / `remaining`) |
+
+---
+
+## Production Scaling & Trade-Offs
+
+* **Vector Store Scaling:** In local Docker Compose and single-node Kubernetes, `rag-ai-api` and `rag-kafka-worker` share a `ReadWriteOnce` PVC for embedded ChromaDB. For multi-node production clusters, swap embedded storage to a standalone **Chroma Server**, **Qdrant**, or **pgvector** service so API and worker pods scale horizontally across nodes.
+* **Key Rotation & Secrets:** Replace plain Kubernetes `Secret` manifests with **AWS Secrets Manager / External Secrets Operator** or **SealedSecrets**, and rotate RS256 signing keys by publishing overlapping `kid` entries in `/oauth2/jwks`.
+* **DevTools Saved-Request Protection:** `AuthRagServer` permits `/.well-known/**`, `/favicon.ico`, and `/error` so Chromium DevTools background probes never overwrite Spring Security's OAuth2 `SavedRequest` during login redirects.
