@@ -6,6 +6,8 @@ from groq import APIConnectionError, APIError, RateLimitError
 from src.retrieval.generator import _get_client
 
 # System prompt: LLM ko strict bolte hain ki sirf N clean search queries de, koi extra baat nahi.
+
+
 _MULTI_QUERY_PROMPT = (
     "You are an AI search assistant for a software codebase. "
     "Generate {n} different search queries that rephrase the user's question using "

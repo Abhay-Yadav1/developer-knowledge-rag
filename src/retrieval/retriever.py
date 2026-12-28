@@ -5,6 +5,7 @@
 Two settings control it:
 
   * k          how many candidates to fetch ("top-k").
+
   * min_score  the SIMILARITY THRESHOLD. Search always returns the k closest
                chunks, even when none of them is actually related to the
                question. Chunks scoring below min_score are rejected, so the
@@ -15,6 +16,8 @@ IMPORTANT: the right min_score depends on the embedding model and on your
 data. The default below is only a starting guess. Use the command-line tool
 at the bottom of this file to look at real scores and tune it.
 """
+
+
 from src.retrieval.multi_query import generate_queries
 import argparse
 import re
