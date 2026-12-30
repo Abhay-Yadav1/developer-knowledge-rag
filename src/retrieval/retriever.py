@@ -89,29 +89,33 @@ def _mmr_select(candidates, k, lambda_mult=DEFAULT_MMR_LAMBDA):
 
     return selected
 
-def _rerank(query, candidates):
-    """Use query term coverage as a small tie-break signal among vector hits.
+_REPO_WIDE_TERMS = {
+    "summary", "summarize", "overview", "architecture", "structure",
+    "entry", "entrypoint", "files", "project", "repository", "repo",
+}
 
-    Cosine scores remain untouched because they drive the calibrated relevance
-    threshold. The lexical signal only changes ordering when it is strong
-    enough to outweigh a small cosine-score difference.
+
+def _rerank(query, candidates):
+    """Use query term coverage and repo-overview hints as tie-break signals among vector hits.
+
+    Cosine scores remain untouched because they drive the calibrated relevance threshold.
     """
     query_terms = _terms(query)
     if not query_terms:
         return candidates
+
+    is_repo_wide = bool(query_terms & _REPO_WIDE_TERMS)
 
     def rank(candidate):
         content_terms = _terms(candidate.text)
         path_terms = _terms(candidate.file_path)
         coverage = len(query_terms & content_terms) / len(query_terms)
         path_match = bool(query_terms & path_terms)
-        # Coverage helps exact identifiers and API names without changing the
-        # similarity score or making lexical-only matches pass the threshold.
-        combined = candidate.score + 0.08 * coverage + (0.02 if path_match else 0.0)
+        overview_boost = 0.10 if (is_repo_wide and candidate.file_path == "__REPO_OVERVIEW__.md") else 0.0
+        combined = candidate.score + 0.08 * coverage + (0.02 if path_match else 0.0) + overview_boost
         return combined, candidate.score
 
     return sorted(candidates, key=rank, reverse=True)
-
 
 @dataclass(frozen=True)
 class RetrievalResult:
@@ -198,15 +202,17 @@ class Retriever:
         elif not self._use_multi_query:
             candidates = _rerank(query, candidates)
 
-        # Step 3: MMR on hai toh diverse k chunks chuno, warna top-k slice karo.
-        if self._use_mmr:
-            candidates = _mmr_select(candidates, k=self._k, lambda_mult=self._mmr_lambda)
-        else:
-            candidates = candidates[:self._k]
+        # Step 3: Pehle min_score threshold lagao taaki MMR weak chunks par slots waste na kare.
+        above_threshold = [c for c in candidates if c.score >= self._min_score]
+        below_threshold = [c for c in candidates if c.score < self._min_score]
 
-        # Step 4: Threshold filter (pure cosine score par).
-        kept = [c for c in candidates if c.score >= self._min_score]
-        rejected = [c for c in candidates if c.score < self._min_score]
+        # Step 4: Valid chunks mein se MMR (diverse top-k) ya plain top-k chuno.
+        if self._use_mmr:
+            kept = _mmr_select(above_threshold, k=self._k, lambda_mult=self._mmr_lambda)
+        else:
+            kept = above_threshold[:self._k]
+
+        rejected = below_threshold[:self._k]
         return RetrievalResult(query=query, chunks=kept, rejected=rejected)
 
 def format_context(result):
